@@ -19,9 +19,7 @@ site/
 !libs/langchain-ivoire/tests/fixtures/*.wav
 .env
 .env.*
-# private model settings (real model ids, language tokens, style tags): never commit or ship
+# local settings files: never commit or ship
 *.private.json
 ivoire-settings.json
 settings.private*.json
-# internal notes: never commit
-RELEASE_CLEAN_REPO.md

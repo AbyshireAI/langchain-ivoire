@@ -17,9 +17,9 @@ path. Do not commit them, and do not commit hypotheses.
 
 ```bash
 # translation, both directions (server from IVOIRE_BASE_URL / IVOIRE_API_KEY, or --base-url)
-uv run python benchmarks/run_benchmark.py mt --test /path/to/everyday_test.jsonl \
-    --name everyday_test --direction bci-fra --direction fra-bci \
-    --out benchmarks/results/everyday_test_<model>_<date>.json
+uv run python benchmarks/run_benchmark.py mt --test /path/to/mt_set_a.jsonl \
+    --name mt_set_a --direction bci-fra --direction fra-bci \
+    --out benchmarks/results/mt_set_a_<model>_<date>.json
 
 # speech recognition; --exclude-overlap drops test sentences that occur in another manifest
 uv run python benchmarks/run_benchmark.py asr --test /path/to/speech_test.jsonl --audio-root /path/to/audio \

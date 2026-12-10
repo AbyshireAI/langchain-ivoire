@@ -1,39 +1,63 @@
 {
-  "task": "asr",
+  "task": "mt",
   "results": [
     {
+      "direction": "bci-fra",
+      "n": 218,
+      "metric": "chrF++",
       "latency": {
-        "p50_ms": 578,
-        "p90_ms": 998,
-        "mean_ms": 664,
-        "max_ms": 1644,
+        "requests": 218,
+        "p50_ms": 373,
+        "p90_ms": 608,
+        "mean_ms": 394,
+        "max_ms": 960,
         "items_per_request": 1
       },
-      "cer": {
-        "score": 8.34,
+      "raw": {
+        "score": 16.12,
         "ci95": [
-          7.7,
-          8.94
+          15.28,
+          16.98
         ]
       },
-      "wer": {
-        "score": 19.28,
+      "norm": {
+        "score": 16.33,
         "ci95": [
-          17.92,
-          20.7
+          15.49,
+          17.22
+        ]
+      }
+    },
+    {
+      "direction": "fra-bci",
+      "n": 218,
+      "metric": "chrF++",
+      "latency": {
+        "requests": 218,
+        "p50_ms": 395,
+        "p90_ms": 638,
+        "mean_ms": 415,
+        "max_ms": 1010,
+        "items_per_request": 1
+      },
+      "raw": {
+        "score": 19.42,
+        "ci95": [
+          18.49,
+          20.36
         ]
       },
-      "cer_with_spaces": {
-        "score": 7.6,
+      "norm": {
+        "score": 19.88,
         "ci95": [
-          7.02,
-          8.15
+          18.91,
+          20.88
         ]
       }
     }
   ],
-  "test_set": "unseen_phone_speakers",
-  "description": "phone recordings of speakers not seen before",
+  "test_set": "mt_set_b",
+  "description": "Set B: held-out sentences, longer than Set A",
   "note": "Measured through the hosted API (https://api.abyshire.ci) with benchmarks/run_benchmark.py, one item per request. Latency is wall-clock per request on the client, network included.",
   "backend": "remote",
   "server_models": {
@@ -53,7 +77,7 @@
   },
   "client": "langchain-ivoire 0.1.0a3 (development tree before the version bump)",
   "python": "3.11.16",
-  "date": "2026-10-16T02:57:13Z",
+  "date": "2026-10-16T03:13:50Z",
   "bootstrap": {
     "n": 1000,
     "seed": 12345,
@@ -62,6 +86,6 @@
   "normalisation": {
     "raw": "none (sacrebleu-equivalent corpus chrF++)",
     "norm": "NFC, unified apostrophes/quotes; Baoulé: tone marks dropped, ɲ->ny",
-    "asr": "lower-case, NFC, punctuation removed, apostrophes unified, ɡ (U+0261) -> g; CER without spaces (cer_with_spaces: with spaces, the offline evaluation's CER)"
+    "asr": "lower-case, NFC, punctuation removed, apostrophes unified, ɡ (U+0261) -> g; CER without spaces (cer_with_spaces: spaces counted)"
   }
 }

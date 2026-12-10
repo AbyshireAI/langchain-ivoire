@@ -1457,7 +1457,7 @@
      },
      "temperature": {
       "type": "number",
-      "description": "ignored (beam search)"
+      "description": "ignored"
      },
      "top_p": {
       "type": "number",

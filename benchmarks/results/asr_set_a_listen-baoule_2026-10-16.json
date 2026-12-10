@@ -3,37 +3,37 @@
   "results": [
     {
       "latency": {
-        "p50_ms": 645,
-        "p90_ms": 825,
-        "mean_ms": 672,
-        "max_ms": 1757,
+        "p50_ms": 578,
+        "p90_ms": 998,
+        "mean_ms": 664,
+        "max_ms": 1644,
         "items_per_request": 1
       },
       "cer": {
-        "score": 7.71,
+        "score": 8.34,
         "ci95": [
-          6.76,
-          8.86
+          7.7,
+          8.94
         ]
       },
       "wer": {
-        "score": 16.38,
+        "score": 19.28,
         "ci95": [
-          15.0,
-          17.96
+          17.92,
+          20.7
         ]
       },
       "cer_with_spaces": {
-        "score": 7.03,
+        "score": 7.6,
         "ci95": [
-          6.12,
-          8.11
+          7.02,
+          8.15
         ]
       }
     }
   ],
-  "test_set": "read_speech_a",
-  "description": "read speech, held-out sentences",
+  "test_set": "asr_set_a",
+  "description": "Set A: speakers held out from training",
   "note": "Measured through the hosted API (https://api.abyshire.ci) with benchmarks/run_benchmark.py, one item per request. Latency is wall-clock per request on the client, network included.",
   "backend": "remote",
   "server_models": {
@@ -53,7 +53,7 @@
   },
   "client": "langchain-ivoire 0.1.0a3 (development tree before the version bump)",
   "python": "3.11.16",
-  "date": "2026-10-16T03:04:11Z",
+  "date": "2026-10-16T02:57:13Z",
   "bootstrap": {
     "n": 1000,
     "seed": 12345,

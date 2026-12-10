@@ -226,10 +226,10 @@ intervals and method: [`docs/benchmarks.md`](docs/benchmarks.md)):
 
 | model | test set | result | latency p50 / p90 |
 |---|---|---|---|
-| `abyshire/translate-baoule` | held-out everyday sentences, n = 716 | chrF++ **36.5** bci → fra, **37.1** fra → bci | 237 / 442 ms |
-| | held-out sentences from Baoulé tales, n = 218 | chrF++ 16.1 bci → fra, 19.4 fra → bci | 373 / 608 ms |
-| `abyshire/listen-baoule` | **phone recordings of speakers not seen before** | **WER 19.3 %**, CER 8.3 % | 578 / 998 ms |
-| | read speech, held-out sentences | WER 16.4 %, CER 7.7 % | 645 / 825 ms |
+| `abyshire/translate-baoule` | Set A (general domain), n = 716 | chrF++ **36.5** bci → fra, **37.1** fra → bci | 237 / 442 ms |
+| | Set B (longer sentences), n = 218 | chrF++ 16.1 bci → fra, 19.4 fra → bci | 373 / 608 ms |
+| `abyshire/listen-baoule` | **Set A (held-out speakers)** | **WER 19.3 %**, CER 8.3 % | 578 / 998 ms |
+| | Set B (held-out sentences) | WER 16.4 %, CER 7.7 % | 645 / 825 ms |
 
 There is no standard public test set for Baoulé yet; the sets are small, so read the confidence
 intervals. The voice and the embeddings have not been benchmarked through the API yet.
