@@ -10,8 +10,9 @@ For agents built with ``langchain.agents.create_agent``, use
 
 from __future__ import annotations
 
+import re
 import time
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Iterator, Sequence
 from typing import Any
 
 from langchain_core.callbacks import (
@@ -20,8 +21,14 @@ from langchain_core.callbacks import (
     CallbackManagerForLLMRun,
 )
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
-from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.messages import (
+    AIMessage,
+    AIMessageChunk,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+)
+from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 from langchain_core.runnables import Runnable, RunnableConfig
 from pydantic import ConfigDict, PrivateAttr
 
@@ -67,6 +74,58 @@ def _ms(t0: float) -> int:
     return round((time.perf_counter() - t0) * 1000)
 
 
+# the end of a sentence: its punctuation, any closing quote or markup, then white space
+_SENTENCE_END = re.compile(r"(?<=[.!?…])([\"'»”)\]*_]*)\s+")
+
+
+class _SentenceBuffer:
+    """Collects streamed text and hands out whole sentences, at most ``limit`` of them."""
+
+    def __init__(self, limit: int | None) -> None:
+        self.limit = limit
+        self.text = ""
+        self.count = 0
+
+    def _take(self, sentences: list[str]) -> list[str]:
+        out = []
+        for s in sentences:
+            if self.limit and self.count >= self.limit:
+                break
+            if s.strip():
+                out.append(s.strip())
+                self.count += 1
+        return out
+
+    def feed(self, piece: str) -> list[str]:
+        self.text += piece
+        parts = _SENTENCE_END.split(self.text)
+        self.text = parts.pop()
+        return self._take([s + end for s, end in zip(parts[::2], parts[1::2], strict=True)])
+
+    def flush(self) -> list[str]:
+        rest, self.text = self.text, ""
+        return self._take([rest])
+
+
+class _StreamState:
+    """What a streamed reply has produced so far (both languages, the wrapped model's chunks)."""
+
+    def __init__(self) -> None:
+        self.raw: list[str] = []
+        self.fra: list[str] = []
+        self.out: list[str] = []
+        self.merged: AIMessageChunk | None = None
+        self.translate_ms = 0
+
+    def take(self, piece: Any) -> str:
+        """Record one chunk of the wrapped model and return its text."""
+        if isinstance(piece, AIMessageChunk):
+            self.merged = piece if self.merged is None else self.merged + piece
+        text = message_text(piece) if isinstance(piece, BaseMessage) else str(piece)
+        self.raw.append(text)
+        return text
+
+
 class IvoireLanguageChat(BaseChatModel):
     """A chat model that speaks ``lang`` by wrapping a French-speaking chat model.
 
@@ -74,6 +133,10 @@ class IvoireLanguageChat(BaseChatModel):
     hint asks the model for short simple French, and the reply is translated back. The returned
     :class:`~langchain_core.messages.AIMessage` holds the ``lang`` text; the French texts and
     per-stage timings are in ``response_metadata["ivoire"]``. Use :func:`with_language` to build one.
+
+    ``stream()`` and ``astream()`` yield the reply one sentence at a time: each sentence is
+    translated as soon as the wrapped model has finished it, so the first words arrive while the
+    model is still writing. The last chunk carries ``response_metadata["ivoire"]``.
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -250,6 +313,124 @@ class IvoireLanguageChat(BaseChatModel):
         timings["translate_out"] = _ms(t0)
         timings["total"] = _ms(t_all)
         return self._result(reply, user_fra, bci, reply_fra, raw, timings)
+
+    # ---- streaming: one translated sentence per chunk ----------------------------------------
+    def _sentence(self, sent: str) -> str:
+        return clean_reply(sent) if self.clean else sent
+
+    @staticmethod
+    def _text_chunk(state: _StreamState, fra: str, text: str) -> ChatGenerationChunk:
+        content = text if not state.out else f" {text}"
+        state.fra.append(fra)
+        state.out.append(text)
+        return ChatGenerationChunk(message=AIMessageChunk(content=content))
+
+    def _last_chunk(
+        self, state: _StreamState, user_fra: str, timings: dict[str, int], t_all: float
+    ) -> ChatGenerationChunk:
+        reply_fra, raw = " ".join(state.fra), "".join(state.raw)
+        reply = " ".join(state.out)
+        timings["translate_out"] = state.translate_ms
+        timings["total"] = _ms(t_all)
+        merged = state.merged
+        meta = dict(merged.response_metadata or {}) if merged is not None else {}
+        meta[IVOIRE_KEY] = {
+            "lang": self.lang,
+            "style": self.style,
+            "backend": self.translator.backend.name,
+            "input_fra": user_fra,
+            "output_fra": reply_fra,
+            **({"raw_output_fra": raw} if raw != reply_fra else {}),
+            "timings_ms": timings,
+        }
+        kw: dict[str, Any] = {"content": "", "response_metadata": meta}
+        if merged is not None:
+            kw["id"] = merged.id
+            kw["tool_call_chunks"] = merged.tool_call_chunks
+            kw["usage_metadata"] = merged.usage_metadata
+        if reply:
+            self._remember(reply, reply_fra)
+        return ChatGenerationChunk(message=AIMessageChunk(**kw))
+
+    def _stream(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> Iterator[ChatGenerationChunk]:
+        t_all = time.perf_counter()
+        timings: dict[str, int] = {}
+        pivot = self.pivot
+        known, todo = self._plan(messages)
+        t0 = time.perf_counter()
+        if todo:
+            for src, tr in zip(todo, pivot.to_french(todo), strict=True):
+                self._remember(src, tr.text)
+        timings["translate_in"] = _ms(t0)
+        fr_messages, user_fra = self._assemble(messages, known, pivot)
+        config: RunnableConfig = {"callbacks": _child_callbacks(run_manager)}
+        buf = _SentenceBuffer(self.max_sentences)
+        state = _StreamState()
+
+        def emit(sentences: list[str]) -> Iterator[ChatGenerationChunk]:
+            for sent in sentences:
+                fra = self._sentence(sent)
+                if not fra.strip():
+                    continue
+                t1 = time.perf_counter()
+                text = pivot.from_french(fra)
+                state.translate_ms += _ms(t1)
+                if text:
+                    yield self._text_chunk(state, fra, text)
+
+        t0 = time.perf_counter()
+        for piece in self.llm.stream(fr_messages, config, **self._llm_kwargs(stop, kwargs)):
+            yield from emit(buf.feed(state.take(piece)))
+        yield from emit(buf.flush())
+        timings["llm"] = max(0, _ms(t0) - state.translate_ms)
+        yield self._last_chunk(state, user_fra, timings, t_all)
+
+    async def _astream(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: AsyncCallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[ChatGenerationChunk]:
+        t_all = time.perf_counter()
+        timings: dict[str, int] = {}
+        pivot = self.pivot
+        known, todo = self._plan(messages)
+        t0 = time.perf_counter()
+        if todo:
+            for src, tr in zip(todo, await pivot.ato_french(todo), strict=True):
+                self._remember(src, tr.text)
+        timings["translate_in"] = _ms(t0)
+        fr_messages, user_fra = self._assemble(messages, known, pivot)
+        config: RunnableConfig = {"callbacks": _child_callbacks(run_manager)}
+        buf = _SentenceBuffer(self.max_sentences)
+        state = _StreamState()
+
+        async def emit(sentences: list[str]) -> AsyncIterator[ChatGenerationChunk]:
+            for sent in sentences:
+                fra = self._sentence(sent)
+                if not fra.strip():
+                    continue
+                t1 = time.perf_counter()
+                text = await pivot.afrom_french(fra)
+                state.translate_ms += _ms(t1)
+                if text:
+                    yield self._text_chunk(state, fra, text)
+
+        t0 = time.perf_counter()
+        async for piece in self.llm.astream(fr_messages, config, **self._llm_kwargs(stop, kwargs)):
+            async for chunk in emit(buf.feed(state.take(piece))):
+                yield chunk
+        async for chunk in emit(buf.flush()):
+            yield chunk
+        timings["llm"] = max(0, _ms(t0) - state.translate_ms)
+        yield self._last_chunk(state, user_fra, timings, t_all)
 
     def bind_tools(self, tools: Sequence[Any], **kwargs: Any) -> IvoireLanguageChat:
         """Bind tools on the wrapped model (tool arguments stay in French/the model's language)."""

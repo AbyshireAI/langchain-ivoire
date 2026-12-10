@@ -6,12 +6,13 @@ import asyncio
 import concurrent.futures
 import itertools
 import time
-from collections.abc import Coroutine, Sequence
+from collections.abc import AsyncIterator, Coroutine, Iterator, Sequence
 from typing import Any, TypeVar
 
+from langchain_ivoire._audio import wav_to_pcm
 from langchain_ivoire._languages import LANGUAGES, PIVOT_LANGUAGES
 from langchain_ivoire.exceptions import IvoireUnsupportedError
-from langchain_ivoire.types import Speech, Transcription, Translation
+from langchain_ivoire.types import Speech, SpeechChunk, Transcription, Translation
 
 __all__ = ["STYLES", "IvoireBackend", "pivot_path", "run_sync"]
 
@@ -40,6 +41,39 @@ def run_sync(coro: Coroutine[Any, Any, T]) -> T:
 
 def _ms(t0: float) -> int:
     return round((time.perf_counter() - t0) * 1000)
+
+
+def _speech_kw(voice: str | None, response_format: str | None) -> dict[str, Any]:
+    """Only the options that were chosen, so backends written before they existed keep working."""
+    kw: dict[str, Any] = {}
+    if voice is not None:
+        kw["voice"] = voice
+    if response_format is not None:
+        kw["response_format"] = response_format
+    return kw
+
+
+def _pcm_chunks(speech: Speech, chunk_ms: int) -> list[SpeechChunk]:
+    """A finished WAV cut into PCM chunks of about ``chunk_ms`` milliseconds."""
+    try:
+        pcm, rate, channels, width = wav_to_pcm(speech.audio)
+    except ValueError:
+        raise IvoireUnsupportedError(
+            f"cannot stream {speech.media_type} audio as PCM; synthesise WAV to stream it"
+        ) from None
+    frame = channels * width
+    step = max(frame, int(rate * max(chunk_ms, 10) / 1000) * frame)
+    return [
+        SpeechChunk(
+            audio=pcm[i : i + step],
+            sample_rate=rate,
+            lang=speech.lang,
+            index=n,
+            channels=channels,
+            sample_width=width,
+        )
+        for n, i in enumerate(range(0, len(pcm), step))
+    ]
 
 
 class IvoireBackend:
@@ -74,16 +108,57 @@ class IvoireBackend:
         raise self._missing("atranscribe()")
 
     # ---- text -> speech ----------------------------------------------------------------------
-    def synthesize(self, text: str, *, lang: str) -> Speech:
-        """Speak ``text`` (in ``lang``); returns WAV bytes."""
+    def synthesize(
+        self,
+        text: str,
+        *,
+        lang: str,
+        voice: str | None = None,
+        response_format: str | None = None,
+    ) -> Speech:
+        """Speak ``text`` (in ``lang``); returns WAV bytes. ``voice``: ``None`` = the default voice.
+
+        ``response_format``: ``None`` = WAV; a backend that can encode other formats takes
+        ``"mp3"``, ``"opus"`` or ``"flac"``.
+
+        Callers pass ``voice`` and ``response_format`` only when one was chosen, so backends
+        written before they existed (``synthesize(text, *, lang)``) keep working."""
+        kw = _speech_kw(voice, response_format)
         if self._overrides("asynthesize"):
-            return run_sync(self.asynthesize(text, lang=lang))
+            return run_sync(self.asynthesize(text, lang=lang, **kw))
         raise self._missing("synthesize()")
 
-    async def asynthesize(self, text: str, *, lang: str) -> Speech:
+    async def asynthesize(
+        self,
+        text: str,
+        *,
+        lang: str,
+        voice: str | None = None,
+        response_format: str | None = None,
+    ) -> Speech:
+        kw = _speech_kw(voice, response_format)
         if self._overrides("synthesize"):
-            return await asyncio.to_thread(self.synthesize, text, lang=lang)
+            return await asyncio.to_thread(self.synthesize, text, lang=lang, **kw)
         raise self._missing("asynthesize()")
+
+    def synthesize_stream(
+        self, text: str, *, lang: str, voice: str | None = None, chunk_ms: int = 200
+    ) -> Iterator[SpeechChunk]:
+        """Speak ``text`` and yield PCM as it becomes available.
+
+        The default synthesises the whole clip, then yields it in pieces of about ``chunk_ms``
+        milliseconds, so every backend can be streamed; a backend whose service streams (the
+        remote API) overrides this and yields the first sound before the clip is finished.
+        """
+        speech = self.synthesize(text, lang=lang, **_speech_kw(voice, None))
+        yield from _pcm_chunks(speech, chunk_ms)
+
+    async def asynthesize_stream(
+        self, text: str, *, lang: str, voice: str | None = None, chunk_ms: int = 200
+    ) -> AsyncIterator[SpeechChunk]:
+        speech = await self.asynthesize(text, lang=lang, **_speech_kw(voice, None))
+        for chunk in _pcm_chunks(speech, chunk_ms):
+            yield chunk
 
     # ---- text -> text ------------------------------------------------------------------------
     def translate_hop(
@@ -127,14 +202,25 @@ class IvoireBackend:
         ]
 
     def translate(
-        self, texts: Sequence[str], *, source: str, target: str, style: str = "everyday"
+        self,
+        texts: Sequence[str],
+        *,
+        source: str,
+        target: str,
+        style: str = "everyday",
+        model: str | None = None,
     ) -> list[Translation]:
-        """Translate ``texts``; English <-> Ivorian language pivots through French."""
+        """Translate ``texts``; English <-> Ivorian language pivots through French.
+
+        ``model`` names a translator for backends that serve more than one (the remote API's
+        ``"mini"``); callers pass it only when one was chosen, and hop-based backends ignore it.
+        """
         texts = list(texts)
         if not texts:
             return []
+        kw = {"model": model} if model is not None else {}
         if self._overrides("atranslate") and not self._overrides("translate_hop"):
-            return run_sync(self.atranslate(texts, source=source, target=target, style=style))
+            return run_sync(self.atranslate(texts, source=source, target=target, style=style, **kw))
         cur = texts
         vias: list[list[tuple[str, str]]] = [[] for _ in texts]
         timings: dict[str, int] = {}
@@ -147,14 +233,21 @@ class IvoireBackend:
         return self._assemble(texts, cur, vias, timings, source, target, style)
 
     async def atranslate(
-        self, texts: Sequence[str], *, source: str, target: str, style: str = "everyday"
+        self,
+        texts: Sequence[str],
+        *,
+        source: str,
+        target: str,
+        style: str = "everyday",
+        model: str | None = None,
     ) -> list[Translation]:
         texts = list(texts)
         if not texts:
             return []
+        kw = {"model": model} if model is not None else {}
         if self._overrides("translate") and not self._overrides("atranslate_hop"):
             return await asyncio.to_thread(
-                self.translate, texts, source=source, target=target, style=style
+                self.translate, texts, source=source, target=target, style=style, **kw
             )
         cur = texts
         vias: list[list[tuple[str, str]]] = [[] for _ in texts]

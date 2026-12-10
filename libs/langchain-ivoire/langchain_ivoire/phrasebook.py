@@ -152,3 +152,42 @@ class Phrasebook:
         if s1 >= self.min_score and s1 - s2 >= self.margin:
             return PhraseMatch(phrase=best, score=round(s1, 3), heard=text, runner_up=round(s2, 3))
         return None
+
+    def search(self, query: str, *, limit: int = 3, min_score: float = 0.6) -> list[PhraseMatch]:
+        """The phrases closest to ``query``, best first.
+
+        ``query`` may be words in the phrasebook's language as they were heard (compared by
+        sound) or a meaning in French or English (compared with the checked translations).
+        Unlike :meth:`match`, this returns several candidates and needs no clear winner.
+        """
+        q = _fold(query)
+        if not q:
+            return []
+        best: dict[str, float] = {}
+        for score, ph in self.scores(query):
+            best[ph.id] = max(best.get(ph.id, 0.0), score)
+        for ph in self.phrases:
+            for meaning in ph.translations.values():
+                m = _fold(meaning)
+                if not m:
+                    continue
+                score = 0.95 if (q in m or m in q) and min(len(q), len(m)) >= 4 else 0.0
+                score = max(score, difflib.SequenceMatcher(None, q, m).ratio())
+                best[ph.id] = max(best.get(ph.id, 0.0), score)
+        by_id = {ph.id: ph for ph in self.phrases}
+        ranked = sorted(best.items(), key=lambda kv: kv[1], reverse=True)
+        return [
+            PhraseMatch(phrase=by_id[i], score=round(s, 3), heard=query)
+            for i, s in ranked[: max(0, limit)]
+            if s >= min_score
+        ]
+
+
+def _fold(text: str) -> str:
+    """Lower-case, accents and punctuation removed, single spaces."""
+    plain = "".join(
+        c
+        for c in unicodedata.normalize("NFD", (text or "").lower())
+        if not unicodedata.combining(c)
+    )
+    return " ".join(re.sub(r"[^\w\s]", " ", plain).split())

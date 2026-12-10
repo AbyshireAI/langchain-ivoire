@@ -143,7 +143,9 @@ class IvoireNotFoundError(IvoireAPIError):
 class IvoireRateLimitError(IvoireAPIError):
     """429 ``rate_limited``: too many requests (still failing after the configured retries).
 
-    ``retry_after`` holds the server's ``Retry-After`` in seconds, when given.
+    ``retry_after`` holds the server's ``Retry-After`` in seconds, when given; ``limit`` and
+    ``remaining`` hold the quota the server reported (``X-RateLimit-Limit`` and
+    ``X-RateLimit-Remaining``), when given.
     """
 
     def __init__(
@@ -155,6 +157,8 @@ class IvoireRateLimitError(IvoireAPIError):
     ) -> None:
         super().__init__(message, status_code, **kwargs)
         self.retry_after = retry_after
+        self.limit: int | None = None
+        self.remaining: int | None = None
 
 
 class IvoireServerError(IvoireAPIError):

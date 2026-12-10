@@ -10,6 +10,8 @@
     options:
       members: false
 
+::: langchain_ivoire.agent.create_ivoire_agent
+
 ## Components
 
 ::: langchain_ivoire.transcriber.IvoireTranscriber
@@ -18,9 +20,13 @@
 
 ::: langchain_ivoire.translator.IvoireTranslator
     options:
-      members: [translate_texts, atranslate_texts]
+      members: [translate_texts, atranslate_texts, batch, abatch]
 
 ::: langchain_ivoire.speaker.IvoireSpeaker
+    options:
+      members: [stream_speech, astream_speech]
+
+::: langchain_ivoire.retrievers.IvoireTranslatingRetriever
     options:
       members: false
 
@@ -28,7 +34,7 @@
 
 ::: langchain_ivoire.tools
     options:
-      members: [IvoireTranslateTool, IvoireTranscribeTool, IvoireSpeakTool, get_tools]
+      members: [IvoireToolkit, IvoireTranslateTool, IvoirePhrasebookTool, IvoireTranscribeTool, IvoireSpeakTool, IvoireLanguagesTool, get_tools]
 
 ## Voice agent
 
@@ -44,7 +50,11 @@
 
 ::: langchain_ivoire.backends.remote.RemoteBackend
     options:
-      members: [translate, languages, models, health]
+      members: [translate, synthesize_stream, asynthesize_stream, languages, models, health, reset_usage]
+
+::: langchain_ivoire.backends.cache.CachedBackend
+    options:
+      members: [stats, clear]
 
 ::: langchain_ivoire.backends.openrouter.OpenRouterBackend
     options:

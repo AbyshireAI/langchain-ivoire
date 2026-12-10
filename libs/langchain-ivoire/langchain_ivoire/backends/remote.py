@@ -9,8 +9,11 @@ Endpoints used:
 ``GET  /v1/models``        model names and versions
 ``GET  /health``           status
 ``POST /listen_bci``       multipart ``audio`` -> ``{bci, fra, eng, asr_confidence, ...}``
-``POST /tts_bci``          ``{"bci": text}`` -> ``{audio_url}``; the WAV is then fetched from
+``POST /tts_bci?b64=1``    ``{"bci": text}`` -> ``{audio_b64}`` (the WAV inline). A server that
+                           answers with ``audio_url`` instead has the WAV fetched from
                            ``base_url + audio_url``
+``POST /v1/audio/speech``  ``{"model", "input", "voice", "response_format"}`` -> audio bytes; used
+                           for MP3, Opus and FLAC, and for streamed PCM
 ``POST /speak_bci``        ``{"text": English, "use_phrasebook": bool}`` -> ``{fra, bci, audio_url}``
 ``POST /listen_eng``       multipart ``audio`` -> English ASR (self-hosted servers only)
 ``POST /agent_text``       ``{"fra": ...}`` or ``{"eng": ...}`` -> server-side LLM reply (self-hosted
@@ -30,20 +33,30 @@ older endpoints are served under both prefixes.
   of one call, so a retried request is never applied twice.
 * **Batching:** :meth:`RemoteBackend.translate` sends at most 32 texts per request and splits texts
   longer than 1000 characters at sentence boundaries, then joins the pieces again.
+* **Quota and usage:** :attr:`RemoteBackend.rate_limit` holds the latest ``X-RateLimit-*`` values
+  and :attr:`RemoteBackend.usage` totals the ``usage`` the API reported (characters, tokens, audio
+  seconds, requests).
+* **Logging:** the ``langchain_ivoire`` logger writes one DEBUG line per attempt (method, path,
+  status, duration, request id). Headers and bodies are never logged.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import email.utils
+import logging
 import os
 import random
 import re
+import threading
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -67,11 +80,71 @@ from langchain_ivoire.exceptions import (
     IvoireUnsupportedLanguageError,
     IvoireUpstreamUnavailableError,
 )
-from langchain_ivoire.types import Speech, Transcription, Translation
+from langchain_ivoire.types import RateLimit, Speech, SpeechChunk, Transcription, Translation
 
-__all__ = ["DEFAULT_BASE_URL", "MAX_BATCH", "MAX_TEXT_CHARS", "RemoteBackend"]
+__all__ = [
+    "DEFAULT_BASE_URL",
+    "FAST_TRANSLATE_MODEL",
+    "MAX_BATCH",
+    "MAX_TEXT_CHARS",
+    "SPEECH_FORMATS",
+    "RemoteBackend",
+    "resolve_translate_model",
+]
+
+logger = logging.getLogger("langchain_ivoire")
 
 DEFAULT_BASE_URL = "https://api.abyshire.ci"
+FAST_TRANSLATE_MODEL = "abyshire/translate-baoule-mini"
+"""The fast translator: Baoulé and French only, lower latency and cost."""
+SPEAK_MODEL = "abyshire/speak-baoule"
+SPEECH_FORMATS: dict[str, str] = {
+    "wav": "audio/wav",
+    "mp3": "audio/mpeg",
+    "opus": "audio/ogg",
+    "flac": "audio/flac",
+}
+"""Speech encodings the API offers, with the media type of each."""
+PCM_SAMPLE_RATE = 24000
+"""Sample rate of streamed PCM when the server names none."""
+
+_MODEL_ALIASES: dict[str, str | None] = {
+    "default": None,
+    "standard": None,
+    "mini": FAST_TRANSLATE_MODEL,
+    "fast": FAST_TRANSLATE_MODEL,
+}
+_FAST_MODELS = frozenset({FAST_TRANSLATE_MODEL, "translate-baoule-mini"})
+_PUBLIC_PATHS = ("/health", "/models")
+
+
+def resolve_translate_model(model: str | None) -> str | None:
+    """A translator name -> the model id to send (``None`` = the server's default translator).
+
+    ``"mini"`` and ``"fast"`` name the fast translator; ``"default"`` and ``"standard"`` the
+    default one; any other string is sent as given.
+    """
+    if model is None:
+        return None
+    if not isinstance(model, str) or not model.strip():
+        raise IvoireConfigError("the translator model must be a non-empty string or None")
+    m = model.strip()
+    return _MODEL_ALIASES.get(m.lower(), m)
+
+
+def _header_int(resp: httpx.Response, name: str) -> int | None:
+    v = (resp.headers.get(name) or "").strip()
+    return int(v) if v.isdigit() else None
+
+
+def _rate_limit(resp: httpx.Response) -> RateLimit | None:
+    limit = _header_int(resp, "x-ratelimit-limit")
+    remaining = _header_int(resp, "x-ratelimit-remaining")
+    if limit is None and remaining is None:
+        return None
+    return RateLimit(limit=limit, remaining=remaining)
+
+
 MAX_BATCH = 32
 """Most texts the server accepts in one ``/v1/translate`` request."""
 MAX_TEXT_CHARS = 1000
@@ -194,7 +267,11 @@ def _raise_for_status(resp: httpx.Response, key_hint: str = _KEY_HINT) -> None:
         msg += f" ({key_hint})"
     kw: dict[str, Any] = {"code": code, "problem": problem, "request_id": rid}
     if issubclass(cls, IvoireRateLimitError):
-        raise cls(msg, status, _retry_after(resp), **kw)
+        err = cls(msg, status, _retry_after(resp), **kw)
+        quota = _rate_limit(resp)
+        if quota is not None:
+            err.limit, err.remaining = quota.limit, quota.remaining
+        raise err
     raise cls(msg, status, **kw)
 
 
@@ -229,11 +306,19 @@ class _TranslatePlan:
     """Texts -> request batches, and the answers back -> :class:`Translation` objects."""
 
     def __init__(
-        self, texts: list[str], source: str, target: str, style: str, wire_style: str | None = None
+        self,
+        texts: list[str],
+        source: str,
+        target: str,
+        style: str,
+        wire_style: str | None = None,
+        model: str | None = None,
     ) -> None:
         self.texts, self.source, self.target, self.style = texts, source, target, style
         self.wire_style = wire_style or style
         """The style name sent to the server (see ``RemoteBackend.style_aliases``)."""
+        self.model = model
+        """The translator to ask for (``None``: the server's default; the field is then not sent)."""
         self.owner: list[int] = []
         self.pieces: list[str] = []
         for i, t in enumerate(texts):
@@ -251,12 +336,15 @@ class _TranslatePlan:
         self.usage: dict[str, int] = {}
 
     def payload(self, batch: list[str]) -> dict[str, Any]:
-        return {
+        body: dict[str, Any] = {
             "texts": batch,
             "source": self.source,
             "target": self.target,
             "style": self.wire_style,
         }
+        if self.model:
+            body["model"] = self.model
+        return body
 
     def add(self, batch: list[str], d: dict[str, Any], rid: str | None) -> None:
         outs = [str(x) for x in d.get("texts") or []]
@@ -328,7 +416,8 @@ class RemoteBackend(IvoireBackend):
         base_url: defaults to ``IVOIRE_BASE_URL`` or ``https://api.abyshire.ci``.
             Any server that speaks this API works: the hosted API's gateway (the default), another
             Abyshire gateway URL you were given, or a self-hosted server (``http://<host>:8090``).
-        timeout: seconds per request.
+        timeout: seconds per request, or an ``httpx.Timeout`` (e.g.
+            ``httpx.Timeout(60, connect=5)`` to give up quickly when the API cannot be reached).
         max_retries: retries for 429/502/503/504 answers and connection errors.
         backoff_factor: first retry delay in seconds (doubles each retry, plus jitter).
         max_backoff: cap on one delay (also caps ``Retry-After``).
@@ -340,17 +429,37 @@ class RemoteBackend(IvoireBackend):
             differently (default: the ``"remote"`` section of the settings file, else none).
         settings: settings file path, or the settings as a mapping (default: looked up; see
             :mod:`langchain_ivoire._settings`).
+        translate_model: the translator ``/v1/translate`` should use: ``None`` (the default
+            translator), ``"mini"`` (the fast one: Baoulé and French only, lower latency and
+            cost) or a model id. English directions always use the default translator, because
+            the fast one does not serve them.
+        transcribe_translations: let the server also translate each transcript to French and
+            English (kept in ``Transcription.metadata["translations"]``). ``False`` skips those
+            two model passes, which makes speech recognition faster; use it when you translate
+            yourself (the voice agent and the middleware do).
+        inline_audio: ask ``/tts_bci`` for the WAV inline (one request per clip instead of two).
+            A server that does not know the option answers with ``audio_url``, which is then
+            fetched as before.
+
+    Attributes:
+        rate_limit: the quota from the latest answer (:class:`~langchain_ivoire.types.RateLimit`),
+            ``None`` until the API has reported one.
+        usage: running totals of what the API reported for this backend: ``requests``,
+            ``characters``, ``prompt_tokens``, ``completion_tokens``, ``total_tokens``,
+            ``audio_seconds`` and ``segments``. Reset with :meth:`reset_usage`.
+        last_request_id: the ``X-Request-Id`` of the latest answer.
     """
 
     name = "remote"
     _key_hint = _KEY_HINT
+    speak_model = SPEAK_MODEL
 
     def __init__(
         self,
         api_key: str | None = None,
         base_url: str | None = None,
         *,
-        timeout: float = 60.0,
+        timeout: float | httpx.Timeout = 60.0,
         max_retries: int = 3,
         backoff_factor: float = 0.5,
         max_backoff: float = 20.0,
@@ -359,6 +468,9 @@ class RemoteBackend(IvoireBackend):
         async_client: httpx.AsyncClient | None = None,
         style_aliases: Mapping[str, str] | None = None,
         settings: SettingsLike = None,
+        translate_model: str | None = None,
+        transcribe_translations: bool = True,
+        inline_audio: bool = True,
     ) -> None:
         self.base_url = (base_url or os.environ.get("IVOIRE_BASE_URL") or DEFAULT_BASE_URL).rstrip(
             "/"
@@ -374,7 +486,15 @@ class RemoteBackend(IvoireBackend):
         self.use_phrasebook = use_phrasebook
         self._client = client
         self._aclient = async_client
+        self._own_client = client is None
         self._own_aclient = async_client is None
+        self._hosted = (urlsplit(self.base_url).hostname or "").lower() == "api.abyshire.ci"
+        self.translate_model = resolve_translate_model(translate_model)
+        self.transcribe_translations = bool(transcribe_translations)
+        self.inline_audio = bool(inline_audio)
+        self.rate_limit: RateLimit | None = None
+        self.usage: dict[str, float] = {}
+        self._usage_lock = threading.Lock()
         self._aclient_loop: asyncio.AbstractEventLoop | None = None
         if style_aliases is None:
             style_aliases = section(load_settings(settings), "remote").get("style_aliases")
@@ -442,44 +562,123 @@ class RemoteBackend(IvoireBackend):
         base = self.backoff_factor * (2.0**attempt)
         return min(base + random.uniform(0, self.backoff_factor), self.max_backoff)
 
-    def _finish(self, resp: httpx.Response) -> httpx.Response:
+    def _note(self, resp: httpx.Response) -> None:
+        """Remember what an answer says about the request id and the quota."""
         self.last_request_id = _request_id(resp) or self.last_request_id
+        quota = _rate_limit(resp)
+        if quota is not None:
+            self.rate_limit = quota
+        self._count({"requests": 1})
+
+    def _finish(self, resp: httpx.Response) -> httpx.Response:
+        self._note(resp)
         _raise_for_status(resp, self._key_hint)
         return resp
 
-    def _request(self, method: str, path: str, **kw: Any) -> httpx.Response:
+    def _count(self, usage: Any) -> None:
+        """Add a ``usage`` object from the API to the running totals."""
+        if not isinstance(usage, Mapping):
+            return
+        with self._usage_lock:
+            for k, v in usage.items():
+                key = "audio_seconds" if k == "seconds" else str(k)
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    self.usage[key] = round(self.usage.get(key, 0) + v, 3)
+
+    def reset_usage(self) -> dict[str, float]:
+        """Clear :attr:`usage` and return the totals it held."""
+        with self._usage_lock:
+            old, self.usage = self.usage, {}
+        return old
+
+    def _require_key(self, path: str, own_client: bool) -> None:
+        """Fail before any network I/O when the hosted API is called without a key.
+
+        Only for the HTTP clients this backend builds itself: a caller-supplied client may add
+        credentials of its own (a proxy, mTLS).
+        """
+        if self._api_key is not None or not self._hosted or not own_client:
+            return
+        if path.rstrip("/").endswith(_PUBLIC_PATHS):
+            return
+        raise IvoireAuthenticationError(
+            f"no API key for {self.base_url}: {self._key_hint} (no request was sent). "
+            "To work offline, use backend='fake'.",
+            None,
+            code="missing_api_key",
+        )
+
+    def _log(
+        self, method: str, path: str, attempt: int, t0: float, resp: httpx.Response | None, err: str
+    ) -> None:
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "%s %s -> %s in %d ms (attempt %d, request id %s)",
+                method,
+                path.split("?", 1)[0],
+                resp.status_code if resp is not None else err,
+                round((time.perf_counter() - t0) * 1000),
+                attempt + 1,
+                (_request_id(resp) if resp is not None else None) or "-",
+            )
+
+    def _unreachable(self, e: Exception) -> IvoireConnectionError:
+        hint = "; the request timed out" if isinstance(e, httpx.TimeoutException) else ""
+        return IvoireConnectionError(f"cannot reach {self.base_url} ({type(e).__name__}){hint}")
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        headers_override: Callable[[str | None], dict[str, str]] | None = None,
+        **kw: Any,
+    ) -> httpx.Response:
+        self._require_key(path, self._own_client)
         idem = str(uuid.uuid4()) if method == "POST" else None
+        make_headers = headers_override or self._headers
         for attempt in range(self.max_retries + 1):
             resp: httpx.Response | None = None
+            t0 = time.perf_counter()
             try:
                 resp = self.client.request(
-                    method, self._url(path), headers=self._headers(idem), **kw
+                    method, self._url(path), headers=make_headers(idem), **kw
                 )
             except httpx.TransportError as e:
+                self._log(method, path, attempt, t0, None, type(e).__name__)
                 if attempt >= self.max_retries:
-                    raise IvoireConnectionError(
-                        f"cannot reach {self.base_url} ({type(e).__name__})"
-                    ) from None
+                    raise self._unreachable(e) from None
             else:
+                self._log(method, path, attempt, t0, resp, "")
                 if resp.status_code not in _RETRY_STATUS or attempt >= self.max_retries:
                     return self._finish(resp)
             time.sleep(self._delay(attempt, resp))
         raise AssertionError("unreachable")  # pragma: no cover
 
-    async def _arequest(self, method: str, path: str, **kw: Any) -> httpx.Response:
+    async def _arequest(
+        self,
+        method: str,
+        path: str,
+        *,
+        headers_override: Callable[[str | None], dict[str, str]] | None = None,
+        **kw: Any,
+    ) -> httpx.Response:
+        self._require_key(path, self._own_aclient)
         idem = str(uuid.uuid4()) if method == "POST" else None
+        make_headers = headers_override or self._headers
         for attempt in range(self.max_retries + 1):
             resp: httpx.Response | None = None
+            t0 = time.perf_counter()
             try:
                 resp = await self.async_client.request(
-                    method, self._url(path), headers=self._headers(idem), **kw
+                    method, self._url(path), headers=make_headers(idem), **kw
                 )
             except httpx.TransportError as e:
+                self._log(method, path, attempt, t0, None, type(e).__name__)
                 if attempt >= self.max_retries:
-                    raise IvoireConnectionError(
-                        f"cannot reach {self.base_url} ({type(e).__name__})"
-                    ) from None
+                    raise self._unreachable(e) from None
             else:
+                self._log(method, path, attempt, t0, resp, "")
                 if resp.status_code not in _RETRY_STATUS or attempt >= self.max_retries:
                     return self._finish(resp)
             await asyncio.sleep(self._delay(attempt, resp))
@@ -534,6 +733,8 @@ class RemoteBackend(IvoireBackend):
         }
         if d.get("usage"):
             meta["usage"] = d["usage"]
+        if d.get("request_id"):
+            meta["request_id"] = str(d["request_id"])
         if d.get("phrase"):  # the server snapped the utterance to a phrasebook entry
             meta["server_phrase"] = d["phrase"]
             meta["server_text"] = d.get("bci", "")
@@ -550,38 +751,251 @@ class RemoteBackend(IvoireBackend):
             metadata=meta,
         )
 
+    def _listen_kw(self, audio: bytes) -> dict[str, Any]:
+        kw: dict[str, Any] = {"files": self._files(audio)}
+        if not self.transcribe_translations:
+            kw["params"] = {"translate": "0"}
+        return kw
+
     def transcribe(self, audio: bytes, *, lang: str) -> Transcription:
         self._check_lang(lang)
-        d = self._request("POST", "/listen_bci", files=self._files(audio)).json()
+        d = self._request("POST", "/listen_bci", **self._listen_kw(audio)).json()
+        self._count(d.get("usage"))
         return self._transcription(d, audio, lang)
 
     async def atranscribe(self, audio: bytes, *, lang: str) -> Transcription:
         self._check_lang(lang)
-        d = (await self._arequest("POST", "/listen_bci", files=self._files(audio))).json()
+        d = (await self._arequest("POST", "/listen_bci", **self._listen_kw(audio))).json()
+        self._count(d.get("usage"))
         return self._transcription(d, audio, lang)
 
     def _speech(self, d: dict[str, Any], wav: bytes, text: str, lang: str) -> Speech:
         info = wav_info(wav)
+        self._count(d.get("usage"))
+        keys = ("timings_ms", "phrase", "fra", "eng", "usage", "voice", "model", "request_id")
         return Speech(
             audio=wav,
             text=d.get("bci", text),
             lang=lang,
             sample_rate=info[0] if info else None,
             audio_s=info[1] if info else d.get("audio_s"),
-            metadata={k: d[k] for k in ("timings_ms", "phrase", "fra", "eng", "usage") if k in d},
+            metadata={k: d[k] for k in keys if k in d},
         )
 
-    def synthesize(self, text: str, *, lang: str) -> Speech:
+    def _tts_kw(self, text: str, voice: str | None) -> dict[str, Any]:
+        kw: dict[str, Any] = {"json": _tts_body(text, voice)}
+        if self.inline_audio:
+            kw["params"] = {"b64": "1"}
+        return kw
+
+    @staticmethod
+    def _inline_wav(d: dict[str, Any]) -> bytes | None:
+        """The WAV a ``/tts_bci`` answer carries inline, if it does."""
+        b64 = d.get("audio_b64")
+        if not isinstance(b64, str) or not b64:
+            return None
+        try:
+            return base64.b64decode(b64, validate=True)
+        except (binascii.Error, ValueError):
+            raise IvoireServerError(
+                "/tts_bci returned audio that is not valid base64", 200
+            ) from None
+
+    @staticmethod
+    def _speech_format(response_format: str | None) -> str:
+        fmt = (response_format or "wav").strip().lower()
+        if fmt not in SPEECH_FORMATS:
+            raise ValueError(
+                f"unknown response_format {response_format!r}; choose one of "
+                f"{', '.join(SPEECH_FORMATS)} (or stream PCM with synthesize_stream)"
+            )
+        return fmt
+
+    def _speech_body(self, text: str, voice: str | None, fmt: str) -> dict[str, Any]:
+        """Body of ``POST /v1/audio/speech``; ``voice`` is sent only when chosen."""
+        body: dict[str, Any] = {"model": self.speak_model, "input": text, "response_format": fmt}
+        if voice is not None:
+            body["voice"] = voice
+        return body
+
+    def _audio_headers(self, idempotency_key: str | None) -> dict[str, str]:
+        return {**self._headers(idempotency_key), "Accept": "application/json, audio/*;q=0.9"}
+
+    def _encoded(self, resp: httpx.Response, text: str, lang: str, fmt: str) -> Speech:
+        """An ``/v1/audio/speech`` answer (MP3, Opus, FLAC or WAV bytes) as a :class:`Speech`."""
+        ctype = resp.headers.get("content-type", "").split(";")[0].strip().lower()
+        if not ctype.startswith("audio/"):
+            raise IvoireServerError(
+                "the speech request was not answered with audio",
+                resp.status_code,
+                request_id=_request_id(resp),
+            )
+        audio = resp.content
+        info = wav_info(audio) if fmt == "wav" else None
+        secs = resp.headers.get("x-usage-audio-seconds")
+        chars = resp.headers.get("x-usage-characters")
+        usage: dict[str, float] = {}
+        try:
+            if secs:
+                usage["audio_seconds"] = float(secs)
+            if chars:
+                usage["characters"] = int(chars)
+        except ValueError:
+            usage = {}
+        self._count(usage)
+        meta: dict[str, Any] = {"model": self.speak_model, "format": fmt}
+        if usage:
+            meta["usage"] = usage
+        rid = _request_id(resp)
+        if rid:
+            meta["request_id"] = rid
+        return Speech(
+            audio=audio,
+            text=text,
+            lang=lang,
+            sample_rate=info[0] if info else None,
+            audio_s=info[1] if info else usage.get("audio_seconds"),
+            media_type=ctype,
+            metadata=meta,
+        )
+
+    def synthesize(
+        self,
+        text: str,
+        *,
+        lang: str,
+        voice: str | None = None,
+        response_format: str | None = None,
+    ) -> Speech:
         self._check_lang(lang)
-        d = self._request("POST", "/tts_bci", json={"bci": text}).json()
-        wav = self._request("GET", d["audio_url"]).content
+        fmt = self._speech_format(response_format)
+        if fmt != "wav":
+            r = self._request(
+                "POST",
+                self._v1("/audio/speech"),
+                json=self._speech_body(text, voice, fmt),
+                headers_override=self._audio_headers,
+            )
+            return self._encoded(r, text, lang, fmt)
+        d = self._request("POST", "/tts_bci", **self._tts_kw(text, voice)).json()
+        wav = self._inline_wav(d)
+        if wav is None:
+            wav = self._request("GET", d["audio_url"]).content
         return self._speech(d, wav, text, lang)
 
-    async def asynthesize(self, text: str, *, lang: str) -> Speech:
+    async def asynthesize(
+        self,
+        text: str,
+        *,
+        lang: str,
+        voice: str | None = None,
+        response_format: str | None = None,
+    ) -> Speech:
         self._check_lang(lang)
-        d = (await self._arequest("POST", "/tts_bci", json={"bci": text})).json()
-        wav = (await self._arequest("GET", d["audio_url"])).content
+        fmt = self._speech_format(response_format)
+        if fmt != "wav":
+            r = await self._arequest(
+                "POST",
+                self._v1("/audio/speech"),
+                json=self._speech_body(text, voice, fmt),
+                headers_override=self._audio_headers,
+            )
+            return self._encoded(r, text, lang, fmt)
+        d = (await self._arequest("POST", "/tts_bci", **self._tts_kw(text, voice))).json()
+        wav = self._inline_wav(d)
+        if wav is None:
+            wav = (await self._arequest("GET", d["audio_url"])).content
         return self._speech(d, wav, text, lang)
+
+    # ---- streamed speech: POST /v1/audio/speech, response_format=pcm ---------------------------
+    def _stream_error(self, resp: httpx.Response, attempt: int) -> float:
+        """An error status on a stream: the delay before the next attempt, or raise."""
+        if resp.status_code in _RETRY_STATUS and attempt < self.max_retries:
+            return self._delay(attempt, resp)
+        self._finish(resp)
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    @staticmethod
+    def _stream_rate(resp: httpx.Response) -> int:
+        return _header_int(resp, "x-sample-rate") or PCM_SAMPLE_RATE
+
+    def synthesize_stream(
+        self, text: str, *, lang: str, voice: str | None = None, chunk_ms: int = 200
+    ) -> Iterator[SpeechChunk]:
+        """Speak ``text`` and yield 16-bit mono PCM while the server is still synthesising.
+
+        A request that fails before any audio arrived is retried like any other; once audio has
+        started, a broken connection raises :class:`IvoireConnectionError`.
+        """
+        self._check_lang(lang)
+        path = self._v1("/audio/speech")
+        self._require_key(path, self._own_client)
+        body = self._speech_body(text, voice, "pcm")
+        idem = str(uuid.uuid4())
+        for attempt in range(self.max_retries + 1):
+            started = False
+            t0 = time.perf_counter()
+            try:
+                with self.client.stream(
+                    "POST", self._url(path), headers=self._audio_headers(idem), json=body
+                ) as resp:
+                    self._log("POST", path, attempt, t0, resp, "")
+                    if resp.status_code >= 400:
+                        resp.read()
+                        delay = self._stream_error(resp, attempt)
+                    else:
+                        self._note(resp)
+                        self._count({"characters": len(text)})
+                        cut = _PcmCutter(self._stream_rate(resp), lang, chunk_ms)
+                        for data in resp.iter_bytes():
+                            for chunk in cut.feed(data):
+                                started = True
+                                yield chunk
+                        yield from cut.flush()
+                        return
+            except httpx.TransportError as e:
+                self._log("POST", path, attempt, t0, None, type(e).__name__)
+                if started or attempt >= self.max_retries:
+                    raise self._unreachable(e) from None
+                delay = self._delay(attempt, None)
+            time.sleep(delay)
+
+    async def asynthesize_stream(
+        self, text: str, *, lang: str, voice: str | None = None, chunk_ms: int = 200
+    ) -> AsyncIterator[SpeechChunk]:
+        self._check_lang(lang)
+        path = self._v1("/audio/speech")
+        self._require_key(path, self._own_aclient)
+        body = self._speech_body(text, voice, "pcm")
+        idem = str(uuid.uuid4())
+        for attempt in range(self.max_retries + 1):
+            started = False
+            t0 = time.perf_counter()
+            try:
+                async with self.async_client.stream(
+                    "POST", self._url(path), headers=self._audio_headers(idem), json=body
+                ) as resp:
+                    self._log("POST", path, attempt, t0, resp, "")
+                    if resp.status_code >= 400:
+                        await resp.aread()
+                        delay = self._stream_error(resp, attempt)
+                    else:
+                        self._note(resp)
+                        self._count({"characters": len(text)})
+                        cut = _PcmCutter(self._stream_rate(resp), lang, chunk_ms)
+                        async for data in resp.aiter_bytes():
+                            for chunk in cut.feed(data):
+                                started = True
+                                yield chunk
+                        for chunk in cut.flush():
+                            yield chunk
+                        return
+            except httpx.TransportError as e:
+                self._log("POST", path, attempt, t0, None, type(e).__name__)
+                if started or attempt >= self.max_retries:
+                    raise self._unreachable(e) from None
+                delay = self._delay(attempt, None)
+            await asyncio.sleep(delay)
 
     def speak_english(self, text: str) -> dict[str, Any]:
         """``POST /speak_bci``: English text -> French, Baoulé text and an ``audio_url``."""
@@ -644,20 +1058,51 @@ class RemoteBackend(IvoireBackend):
             "(the hosted API has it)."
         )
 
+    def _model_for(self, model: str | None, source: str, target: str) -> str | None:
+        """The translator for one call; the fast one gives way to the default for English."""
+        chosen = resolve_translate_model(model) if model is not None else self.translate_model
+        if chosen in _FAST_MODELS and "eng" in (source, target):
+            return None
+        return chosen
+
+    def _plan(
+        self, texts: list[str], source: str, target: str, style: str, model: str | None
+    ) -> _TranslatePlan:
+        return _TranslatePlan(
+            texts,
+            source,
+            target,
+            style,
+            self.style_aliases.get(style),
+            self._model_for(model, source, target),
+        )
+
     def translate(
-        self, texts: Sequence[str], *, source: str, target: str, style: str = "everyday"
+        self,
+        texts: Sequence[str],
+        *,
+        source: str,
+        target: str,
+        style: str = "everyday",
+        model: str | None = None,
     ) -> list[Translation]:
-        """Translate ``texts`` with ``POST /v1/translate`` (batched, long texts split)."""
+        """Translate ``texts`` with ``POST /v1/translate`` (batched, long texts split).
+
+        ``model`` overrides :attr:`translate_model` for this call (``"mini"``, ``"default"`` or
+        a model id).
+        """
         texts = list(texts)
         pivot_path(source, target)  # validates source != target
         if not texts:
             return []
         if self._has_translate is not False:
-            plan = _TranslatePlan(texts, source, target, style, self.style_aliases.get(style))
+            plan = self._plan(texts, source, target, style, model)
             try:
                 for batch in plan.batches:
                     r = self._request("POST", self._v1("/translate"), json=plan.payload(batch))
-                    plan.add(batch, r.json(), _request_id(r))
+                    d = r.json()
+                    self._count(d.get("usage"))
+                    plan.add(batch, d, _request_id(r))
             except IvoireAPIError as e:
                 if not _endpoint_missing(e):
                     raise
@@ -668,20 +1113,28 @@ class RemoteBackend(IvoireBackend):
         return self._fallback(texts, source, target, style)
 
     async def atranslate(
-        self, texts: Sequence[str], *, source: str, target: str, style: str = "everyday"
+        self,
+        texts: Sequence[str],
+        *,
+        source: str,
+        target: str,
+        style: str = "everyday",
+        model: str | None = None,
     ) -> list[Translation]:
         texts = list(texts)
         pivot_path(source, target)
         if not texts:
             return []
         if self._has_translate is not False:
-            plan = _TranslatePlan(texts, source, target, style, self.style_aliases.get(style))
+            plan = self._plan(texts, source, target, style, model)
             try:
                 for batch in plan.batches:
                     r = await self._arequest(
                         "POST", self._v1("/translate"), json=plan.payload(batch)
                     )
-                    plan.add(batch, r.json(), _request_id(r))
+                    d = r.json()
+                    self._count(d.get("usage"))
+                    plan.add(batch, d, _request_id(r))
             except IvoireAPIError as e:
                 if not _endpoint_missing(e):
                     raise
@@ -701,3 +1154,41 @@ class RemoteBackend(IvoireBackend):
         if self._aclient is not None:
             await self._aclient.aclose()
             self._aclient = None
+
+
+def _tts_body(text: str, voice: str | None) -> dict[str, Any]:
+    """``/tts_bci`` body; ``voice`` is sent only when chosen (the API's default voice otherwise)."""
+    return {"bci": text} if voice is None else {"bci": text, "voice": voice}
+
+
+class _PcmCutter:
+    """Regroups a byte stream of 16-bit mono PCM into chunks of whole samples."""
+
+    def __init__(self, sample_rate: int, lang: str, chunk_ms: int) -> None:
+        self.sample_rate, self.lang = sample_rate, lang
+        self.step = max(2, int(sample_rate * max(chunk_ms, 10) / 1000) * 2)
+        self.buf = bytearray()
+        self.index = 0
+
+    def _chunk(self, data: bytes) -> SpeechChunk:
+        chunk = SpeechChunk(
+            audio=data, sample_rate=self.sample_rate, lang=self.lang, index=self.index
+        )
+        self.index += 1
+        return chunk
+
+    def feed(self, data: bytes) -> list[SpeechChunk]:
+        self.buf += data
+        out: list[SpeechChunk] = []
+        while len(self.buf) >= self.step:
+            out.append(self._chunk(bytes(self.buf[: self.step])))
+            del self.buf[: self.step]
+        return out
+
+    def flush(self) -> list[SpeechChunk]:
+        n = len(self.buf) - len(self.buf) % 2
+        if not n:
+            return []
+        data = bytes(self.buf[:n])
+        self.buf.clear()
+        return [self._chunk(data)]

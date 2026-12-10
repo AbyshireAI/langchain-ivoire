@@ -1,6 +1,6 @@
 # langchain-ivoire
 
-!!! note "Status: preview (`0.1.0a3`, alpha)"
+!!! note "Status: preview (`0.1.0a4`, alpha)"
     Access to the hosted API is by request (translation is the public service; speech recognition, the voice and embeddings are by approval). Interfaces may change before 0.1.0.
 
 LangChain and LangGraph components for **Ivorian languages**. **Baoulé** (ISO 639-3 `bci`) works now;
@@ -20,7 +20,7 @@ pip install langchain-ivoire            # remote API client (light: no torch)
 pip install "langchain-ivoire[mcp]"     # + the ivoire-mcp server
 ```
 
-While only the preview is on PyPI, pip installs it without `--pre`; pin it with `pip install "langchain-ivoire==0.1.0a3"`.
+While only the preview is on PyPI, pip installs it without `--pre`; pin it with `pip install "langchain-ivoire==0.1.0a4"`.
 
 The remote backend reads `IVOIRE_API_KEY` (an API key from Abyshire) and, optionally,
 `IVOIRE_BASE_URL` (another server running the same API). Pass `backend="fake"` to try everything
@@ -82,6 +82,7 @@ from langchain_ivoire import IvoireEmbeddings, IvoireSpeaker, OpenRouterBackend
 
 api = OpenRouterBackend(base_url="https://api.abyshire.ci")  # key from IVOIRE_API_KEY
 IvoireSpeaker(backend=api).invoke("Bla di like.")
+IvoireSpeaker(backend=api, voice="konan").invoke("Bla di like.")  # voices: "kouassi" (default), "konan"
 emb = IvoireEmbeddings()  # the Abyshire API by default, IVOIRE_API_KEY
 ```
 
@@ -92,6 +93,10 @@ was granted (`OpenRouterBackend(listen_model=..., speak_model=..., embed_model=.
 - `OPENROUTER_API_KEY` is only ever sent to OpenRouter. With any other `base_url` the key comes from
   `api_key=` or `IVOIRE_API_KEY`. Keys never appear in logs, reprs or error messages.
 - Model ids can be changed: `OpenRouterBackend(translate_model=..., voice=..., ...)`.
+- Voices: Kouassi (`"kouassi"`, the default voice) and Konan (`"konan"`, a deeper voice). Choose
+  one per speaker or tool with `IvoireSpeaker(voice="konan")` or `IvoireSpeakTool(voice="konan")`;
+  without it the default voice (Kouassi) is used, as before. `"akissi"` is a deprecated alias of
+  Kouassi; the older ids `"female"` and `"male"` still work. An unknown voice is rejected by the API (HTTP 400).
 - The default `remote` backend's `base_url` can point at any Abyshire API URL you were given; it uses
   the native endpoints (`/v1/translate`, ...) rather than the OpenAI-compatible ones.
 

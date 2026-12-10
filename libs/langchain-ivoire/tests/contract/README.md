@@ -1,7 +1,9 @@
 # API contract
 
 `openapi_v1.json` is a vendored copy of the hosted API's OpenAPI 3.1 spec (API version 2.0.0,
-refreshed 16 Oct 2026; the file name is kept so the tests and tools that load it need no change).
+refreshed 16 Oct 2026, with the fast translator `abyshire/translate-baoule-mini` and the `model`
+field of `/v1/translate` added on 10 Dec 2026; the file name is kept so the tests and tools that
+load it need no change).
 `tests/unit_tests/test_api_contract.py` checks the remote client and the unit-test fixtures
 (`tests/unit_tests/_api_fixtures.py`) against it, offline; the integration tests also validate live
 answers against it.

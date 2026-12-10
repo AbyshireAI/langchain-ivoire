@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "langchain-ivoire"
-version = "0.1.0a3"
+version = "0.1.0a4"
 description = "LangChain integration for Ivorian languages (Baoulé first): speech recognition, translation, speech synthesis, a language wrapper for any chat model and a voice agent."
 readme = "README.md"
 license = "MIT"

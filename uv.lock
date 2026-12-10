@@ -899,7 +899,7 @@ wheels = [
 
 [[package]]
 name = "langchain-ivoire"
-version = "0.1.0a3"
+version = "0.1.0a4"
 source = { editable = "libs/langchain-ivoire" }
 dependencies = [
     { name = "httpx" },

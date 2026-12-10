@@ -30,20 +30,23 @@ import httpx
 from langchain_core.messages import BaseMessage
 from langchain_core.messages.content import AudioContentBlock, create_audio_block
 
-from langchain_ivoire._audio import sniff_media_type, wav_info
-from langchain_ivoire.types import Speech
+from langchain_ivoire._audio import pcm_to_wav, sniff_media_type, wav_info, wav_to_pcm
+from langchain_ivoire.types import Speech, SpeechChunk
 
 __all__ = [
     "MAX_AUDIO_BYTES",
     "afetch_audio_url",
     "afrom_audio_block",
     "check_audio_url",
+    "chunks_to_speech",
     "decode_base64_audio",
     "fetch_audio_url",
     "from_audio_block",
     "is_audio_block",
     "latest_audio_block",
+    "pcm_to_wav",
     "to_audio_block",
+    "wav_to_pcm",
 ]
 
 MAX_AUDIO_BYTES = 25 * 1024 * 1024
@@ -93,6 +96,33 @@ def to_audio_block(
                 extras = {"sample_rate": info[0], "audio_s": info[1], **extras}
     return create_audio_block(
         base64=base64.b64encode(data).decode("ascii"), mime_type=mime_type, **extras
+    )
+
+
+def chunks_to_speech(chunks: Iterable[SpeechChunk], text: str = "") -> Speech:
+    """Join streamed PCM chunks into one :class:`~langchain_ivoire.Speech` holding a WAV.
+
+    Raises:
+        ValueError: there are no chunks, or they do not share one sample format.
+    """
+    parts = list(chunks)
+    if not parts:
+        raise ValueError("no audio chunks")
+    first = parts[0]
+    fmt = (first.sample_rate, first.channels, first.sample_width)
+    if any((c.sample_rate, c.channels, c.sample_width) != fmt for c in parts):
+        raise ValueError("the chunks do not share one sample rate and format")
+    pcm = b"".join(c.audio for c in parts)
+    wav = pcm_to_wav(
+        pcm, first.sample_rate, channels=first.channels, sample_width=first.sample_width
+    )
+    seconds = len(pcm) / float(first.sample_rate * first.channels * first.sample_width)
+    return Speech(
+        audio=wav,
+        text=text,
+        lang=first.lang,
+        sample_rate=first.sample_rate,
+        audio_s=round(seconds, 2),
     )
 
 
