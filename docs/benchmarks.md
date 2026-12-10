@@ -16,13 +16,13 @@ chrF++ (higher is better). `norm` ignores tone marks and spelling variants of ɲ
 
 | test set | direction | n | chrF++ [95% CI] | chrF++ norm | latency p50 / p90 |
 |---|---|---|---|---|---|
-| held-out everyday sentences (style `everyday`) | bci → fra | 716 | **36.5** [35.0, 37.9] | 36.6 | 237 / 442 ms |
+| Set A (general domain) | bci → fra | 716 | **36.5** [35.0, 37.9] | 36.6 | 237 / 442 ms |
 | | fra → bci | 716 | **37.1** [35.7, 38.4] | 37.1 | 228 / 433 ms |
-| held-out sentences from Baoulé tales (style `tale`) | bci → fra | 218 | **16.1** [15.3, 17.0] | 16.3 | 373 / 608 ms |
+| Set B (longer sentences) | bci → fra | 218 | **16.1** [15.3, 17.0] | 16.3 | 373 / 608 ms |
 | | fra → bci | 218 | **19.4** [18.5, 20.4] | 19.9 | 395 / 638 ms |
 
-- The tales are long, literary sentences whose reference translations are often free; they are much
-  harder than everyday sentences.
+- Set B has longer sentences whose reference translations are often free; it is much harder than
+  Set A.
 - One sentence per request. Batched requests amortise the latency over several sentences.
 
 ## Speech recognition: `abyshire/listen-baoule`
@@ -31,8 +31,8 @@ Lower is better. `CER` ignores spaces; `CER, spaces counted` counts them.
 
 | test set | CER [95% CI] | CER, spaces counted | WER [95% CI] | latency p50 / p90 |
 |---|---|---|---|---|
-| **phone recordings of speakers not seen before** | **8.3 %** [7.7, 8.9] | 7.6 % | **19.3 %** [17.9, 20.7] | 578 / 998 ms |
-| read speech, held-out sentences | 7.7 % [6.8, 8.9] | 7.0 % | 16.4 % [15.0, 18.0] | 645 / 825 ms |
+| **Set A (held-out speakers)** | **8.3 %** [7.7, 8.9] | 7.6 % | **19.3 %** [17.9, 20.7] | 578 / 998 ms |
+| Set B (held-out sentences) | 7.7 % [6.8, 8.9] | 7.0 % | 16.4 % [15.0, 18.0] | 645 / 825 ms |
 
 - Latency covers uploading the recording (a few seconds of 16 kHz WAV), recognition and the answer.
 - Noisy audio, code-switching with French and names are harder than these sets.

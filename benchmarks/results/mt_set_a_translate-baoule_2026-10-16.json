@@ -1,6 +1,5 @@
 {
   "task": "mt",
-  "style": "everyday",
   "results": [
     {
       "direction": "bci-fra",
@@ -57,8 +56,8 @@
       }
     }
   ],
-  "test_set": "everyday",
-  "description": "held-out everyday sentences",
+  "test_set": "mt_set_a",
+  "description": "Set A: held-out sentences, general domain",
   "note": "Measured through the hosted API (https://api.abyshire.ci) with benchmarks/run_benchmark.py, one item per request. Latency is wall-clock per request on the client, network included.",
   "backend": "remote",
   "server_models": {

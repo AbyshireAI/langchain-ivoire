@@ -2,19 +2,19 @@
 
 Translation (chrF++, corpus level, both "raw" and normalised scores, bootstrap 95% CI)::
 
-    python benchmarks/run_benchmark.py mt --test PATH/everyday_test.jsonl \\
+    python benchmarks/run_benchmark.py mt --test PATH/mt_set_a.jsonl \\
         --direction bci-fra --direction fra-bci --backend remote --out benchmarks/results/x.json
 
 Speech recognition (CER and WER, bootstrap 95% CI, speaker count)::
 
-    python benchmarks/run_benchmark.py asr --test PATH/read_speech_a.jsonl --audio-root PATH/audio \\
+    python benchmarks/run_benchmark.py asr --test PATH/asr_set_b.jsonl --audio-root PATH/audio \\
         --exclude-overlap PATH/other.jsonl --backend remote --out benchmarks/results/y.json
 
 ``--check-overlap`` reports speaker and sentence overlap with a reference manifest without removing
 anything::
 
-    python benchmarks/run_benchmark.py asr --test PATH/unseen_phone_speakers.jsonl \\
-        --audio-root PATH/audio --check-overlap PATH/other.jsonl --name unseen_phone_speakers \\
+    python benchmarks/run_benchmark.py asr --test PATH/asr_set_a.jsonl \\
+        --audio-root PATH/audio --check-overlap PATH/other.jsonl --name asr_set_a \\
         --out benchmarks/results/z.json
 
 Offline smoke run on the bundled sample (fake backend, no network)::

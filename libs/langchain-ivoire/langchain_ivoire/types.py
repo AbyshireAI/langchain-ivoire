@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-__all__ = ["Speech", "Transcription", "Translation"]
+__all__ = ["RateLimit", "Speech", "SpeechChunk", "Transcription", "Translation"]
 
 
 @dataclass(frozen=True)
@@ -78,3 +78,43 @@ class Speech:
         d = asdict(self)
         d["audio"] = f"<{len(self.audio)} bytes>"
         return d
+
+
+@dataclass(frozen=True)
+class SpeechChunk:
+    """A piece of streamed speech: raw PCM (signed little-endian, no header).
+
+    Chunks always hold whole samples, so each one can be written straight to an audio device or
+    a telephony stream. Join them with :func:`langchain_ivoire.audio.chunks_to_speech`.
+    """
+
+    audio: bytes = field(repr=False)
+    sample_rate: int
+    lang: str
+    index: int = 0
+    """Position of the chunk in its stream, from 0."""
+    channels: int = 1
+    sample_width: int = 2
+    """Bytes per sample (2 = 16-bit)."""
+    media_type: str = "audio/pcm"
+
+    @property
+    def audio_s(self) -> float:
+        """Duration of this chunk in seconds."""
+        frame = self.channels * self.sample_width
+        return len(self.audio) / float(frame * self.sample_rate) if self.sample_rate else 0.0
+
+
+@dataclass(frozen=True)
+class RateLimit:
+    """The request quota the API reported on its latest answer (per key, per minute)."""
+
+    limit: int | None = None
+    """Requests allowed per window."""
+    remaining: int | None = None
+    """Requests left in the current window."""
+
+    @property
+    def exhausted(self) -> bool:
+        """True when the API said no request is left in this window."""
+        return self.remaining is not None and self.remaining <= 0

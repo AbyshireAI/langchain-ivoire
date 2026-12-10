@@ -7,6 +7,7 @@ from __future__ import annotations
 from typing import Any, Literal, Union
 
 from langchain_ivoire.backends.base import STYLES, IvoireBackend, pivot_path
+from langchain_ivoire.backends.cache import CachedBackend
 from langchain_ivoire.backends.fake import FakeBackend
 from langchain_ivoire.backends.openrouter import OPENROUTER_BASE_URL, OpenRouterBackend
 from langchain_ivoire.backends.remote import DEFAULT_BASE_URL, RemoteBackend
@@ -17,6 +18,7 @@ __all__ = [
     "OPENROUTER_BASE_URL",
     "STYLES",
     "BackendLike",
+    "CachedBackend",
     "FakeBackend",
     "IvoireBackend",
     "OpenRouterBackend",

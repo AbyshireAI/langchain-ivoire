@@ -7,6 +7,79 @@ least one minor release.
 
 ## [Unreleased]
 
+## [0.1.0a4] - 2026-12-10
+
+Fourth preview. Everything below is additive: the public API of `0.1.0a3` is unchanged
+(`tests/unit_tests/test_backward_compat.py` holds that line).
+
+### Added
+
+- A second voice. `IvoireSpeaker(voice=...)` and `IvoireSpeakTool(voice=...)` choose Kouassi
+  (`"kouassi"`, the default voice) or Konan (`"konan"`, a deeper voice); `"akissi"` (the earlier
+  name of the default voice) is a deprecated alias of Kouassi, and the ids `"female"` and `"male"` are
+  also accepted. `voice` is sent to `/tts_bci` and `/audio/speech` only when it is set, so
+  nothing changes for existing code. `IvoireBackend.synthesize()` / `asynthesize()` take an optional
+  `voice`; backends written without it keep working with the default voice.
+- **Streaming speech.** `IvoireSpeaker.stream_speech()` / `astream_speech()` yield `SpeechChunk`s
+  (16-bit mono PCM) as the audio is produced, so playback can start before the clip is finished.
+  `RemoteBackend` and `OpenRouterBackend` stream from `/v1/audio/speech`; every other backend is
+  cut into chunks from its WAV. `IvoireBackend.synthesize_stream()` / `asynthesize_stream()` are
+  the backend methods. `langchain_ivoire.audio` gains `chunks_to_speech`, `pcm_to_wav` and
+  `wav_to_pcm`.
+- **Streaming chat.** `with_language(...).stream()` / `.astream()` yield the reply one translated
+  sentence at a time instead of one chunk at the end; the last chunk carries
+  `response_metadata["ivoire"]`. `invoke()` is unchanged.
+- **The fast translator.** `IvoireTranslator(model="mini")` and `RemoteBackend(translate_model="mini")`
+  use `abyshire/translate-baoule-mini` (Baoulé and French only; the default translator is used
+  for English automatically). `IvoireBackend.translate()` takes an optional `model`, sent only
+  when set.
+- **Batched translation.** `IvoireTranslator.batch()` / `abatch()` send one request per direction
+  and style (32 texts per request on the remote API) instead of one request per text.
+- **`IvoireToolkit`**: the agent tools on one shared backend, with `ivoire_phrasebook`
+  (`IvoirePhrasebookTool`, looks up checked phrases by sound or meaning) and `ivoire_languages`
+  (`IvoireLanguagesTool`). The translate tool takes an optional `style`. With
+  `handle_errors=True` (the toolkit's default) a failed call returns a short tool message to the
+  model instead of raising. `get_tools()` gains `phrasebook=` and `handle_errors=`.
+- **`create_ivoire_agent(model, tools)`**: `create_agent` with `IvoireLanguageMiddleware` in one
+  call.
+- **`IvoireTranslatingRetriever`**: ask any French (or English) retriever in Baoulé; optionally
+  translates the passages back.
+- **`CachedBackend`**: an in-memory cache (LRU, optional TTL) around any backend for translation,
+  embeddings and, on request, speech; a batch only sends the texts that are not cached.
+- **Audio formats.** `IvoireSpeaker(response_format="mp3" | "opus" | "flac")` and
+  `IvoireSpeakTool(audio_format=...)`; WAV stays the default.
+- **Quota and usage.** `RemoteBackend.rate_limit` (`RateLimit(limit, remaining)` from the last
+  answer), `RemoteBackend.usage` / `reset_usage()`, and `limit` / `remaining` on
+  `IvoireRateLimitError`.
+- `Phrasebook.search()`: several candidates by sound or by French/English meaning.
+- `FakeBackend.embed()`: deterministic vectors, so `IvoireEmbeddings` and vector stores work in
+  offline tests.
+- `IvoireTranscriber` accepts a standard audio content block as input.
+- `RemoteBackend(timeout=httpx.Timeout(...))`, `transcribe_translations=False` (skip the French
+  and English the server adds to a transcript) and `inline_audio=False`.
+- Debug logging on the `langchain_ivoire` logger: one line per request (method, path, status,
+  duration, request id); never keys, texts or audio.
+- Examples: `toolkit_agent.py`, `streaming_voice.py`, `translating_retriever.py` (all run offline).
+- Tests: the old public API as documented in the `0.1.0a3` README, the standard `langchain-tests`
+  suites for the new tools and for embeddings, and opt-in live tests for the hosted API.
+
+### Changed
+
+- **Speech takes one request instead of two.** `RemoteBackend.synthesize()` asks for the audio in
+  the answer itself and falls back to downloading `audio_url` when the server does not send it.
+- **A missing key fails before the request.** With the hosted API and no key, calls raise
+  `IvoireAuthenticationError` (code `missing_api_key`) with instructions, instead of a 401 after a
+  round trip. Self-hosted URLs, public routes (`/health`, `/v1/models`) and backends given their
+  own HTTP client are not affected.
+- `FakeBackend.embed()` now returns vectors instead of raising `NotImplementedError`; a backend
+  without embeddings (the `IvoireBackend` default) still raises.
+- The README is organised around a quick start and recipes, in English and French.
+- The vendored API contract lists the fast translator and the `model` field of `/v1/translate`.
+
+### Fixed
+
+- `mypy --strict` is clean on the package and the tests.
+
 ## [0.1.0a3] - 2026-10-16
 
 Third preview. The package is an API client: the models are served through the
@@ -125,7 +198,8 @@ before 0.1.0.
 - Unit tests block the network (pytest-socket). The transcribe tool and MCP server refuse local file
   paths and private-network URLs.
 
-[Unreleased]: https://github.com/AbyshireAI/langchain-ivoire/compare/v0.1.0a3...HEAD
+[Unreleased]: https://github.com/AbyshireAI/langchain-ivoire/compare/v0.1.0a4...HEAD
+[0.1.0a4]: https://github.com/AbyshireAI/langchain-ivoire/compare/v0.1.0a3...v0.1.0a4
 [0.1.0a3]: https://github.com/AbyshireAI/langchain-ivoire/compare/v0.1.0a2...v0.1.0a3
 [0.1.0a2]: https://github.com/AbyshireAI/langchain-ivoire/compare/v0.1.0a1...v0.1.0a2
 [0.1.0a1]: https://github.com/AbyshireAI/langchain-ivoire/releases/tag/v0.1.0a1

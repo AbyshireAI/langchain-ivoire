@@ -1,64 +1,39 @@
 {
-  "task": "mt",
-  "style": "tale",
+  "task": "asr",
   "results": [
     {
-      "direction": "bci-fra",
-      "n": 218,
-      "metric": "chrF++",
       "latency": {
-        "requests": 218,
-        "p50_ms": 373,
-        "p90_ms": 608,
-        "mean_ms": 394,
-        "max_ms": 960,
+        "p50_ms": 645,
+        "p90_ms": 825,
+        "mean_ms": 672,
+        "max_ms": 1757,
         "items_per_request": 1
       },
-      "raw": {
-        "score": 16.12,
+      "cer": {
+        "score": 7.71,
         "ci95": [
-          15.28,
-          16.98
+          6.76,
+          8.86
         ]
       },
-      "norm": {
-        "score": 16.33,
+      "wer": {
+        "score": 16.38,
         "ci95": [
-          15.49,
-          17.22
-        ]
-      }
-    },
-    {
-      "direction": "fra-bci",
-      "n": 218,
-      "metric": "chrF++",
-      "latency": {
-        "requests": 218,
-        "p50_ms": 395,
-        "p90_ms": 638,
-        "mean_ms": 415,
-        "max_ms": 1010,
-        "items_per_request": 1
-      },
-      "raw": {
-        "score": 19.42,
-        "ci95": [
-          18.49,
-          20.36
+          15.0,
+          17.96
         ]
       },
-      "norm": {
-        "score": 19.88,
+      "cer_with_spaces": {
+        "score": 7.03,
         "ci95": [
-          18.91,
-          20.88
+          6.12,
+          8.11
         ]
       }
     }
   ],
-  "test_set": "tales",
-  "description": "held-out sentences from Baoulé tales (style `tale`)",
+  "test_set": "asr_set_b",
+  "description": "Set B: held-out sentences",
   "note": "Measured through the hosted API (https://api.abyshire.ci) with benchmarks/run_benchmark.py, one item per request. Latency is wall-clock per request on the client, network included.",
   "backend": "remote",
   "server_models": {
@@ -78,7 +53,7 @@
   },
   "client": "langchain-ivoire 0.1.0a3 (development tree before the version bump)",
   "python": "3.11.16",
-  "date": "2026-10-16T03:13:50Z",
+  "date": "2026-10-16T03:04:11Z",
   "bootstrap": {
     "n": 1000,
     "seed": 12345,
@@ -87,6 +62,6 @@
   "normalisation": {
     "raw": "none (sacrebleu-equivalent corpus chrF++)",
     "norm": "NFC, unified apostrophes/quotes; Baoulé: tone marks dropped, ɲ->ny",
-    "asr": "lower-case, NFC, punctuation removed, apostrophes unified, ɡ (U+0261) -> g; CER without spaces (cer_with_spaces: spaces counted)"
+    "asr": "lower-case, NFC, punctuation removed, apostrophes unified, ɡ (U+0261) -> g; CER without spaces (cer_with_spaces: with spaces, the offline evaluation's CER)"
   }
 }

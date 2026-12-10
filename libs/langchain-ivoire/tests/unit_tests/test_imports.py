@@ -21,4 +21,4 @@ def test_public_api() -> None:
     assert set(langchain_ivoire.__all__) >= EXPECTED
     for name in langchain_ivoire.__all__:
         assert hasattr(langchain_ivoire, name), name
-    assert langchain_ivoire.__version__ == "0.1.0a3"
+    assert langchain_ivoire.__version__ == "0.1.0a4"

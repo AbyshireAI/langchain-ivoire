@@ -846,6 +846,17 @@
      },
      "style": {
       "$ref": "#/components/schemas/Style"
+     },
+     "model": {
+      "type": "string",
+      "default": "abyshire/translate-baoule",
+      "enum": [
+       "abyshire/translate-baoule",
+       "abyshire/translate-baoule-mini",
+       "translate-baoule",
+       "translate-baoule-mini"
+      ],
+      "description": "the translator; the mini one is fast, Baoulé <-> French only"
      }
     }
    },
@@ -862,13 +873,17 @@
       "description": "product id of the translator"
      },
      "pivot": {
-      "type": "string",
-      "description": "product id used for English<->French (the same translator)"
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "product id used for English<->French (the same translator); null for the mini translator"
      },
      "tier": {
       "type": "string",
       "enum": [
-       "commercial"
+       "commercial",
+       "fast"
       ]
      }
     }
@@ -1198,6 +1213,7 @@
       "type": "string",
       "enum": [
        "abyshire/translate-baoule",
+       "abyshire/translate-baoule-mini",
        "abyshire/listen-baoule",
        "abyshire/speak-baoule",
        "abyshire/embed-baoule"
@@ -1300,6 +1316,14 @@
         }
        }
       }
+     },
+     "speed": {
+      "type": "string",
+      "enum": [
+       "standard",
+       "fast"
+      ],
+      "description": "translators only"
      }
     }
    },
@@ -1433,7 +1457,7 @@
      },
      "temperature": {
       "type": "number",
-      "description": "ignored (beam search)"
+      "description": "ignored"
      },
      "top_p": {
       "type": "number",

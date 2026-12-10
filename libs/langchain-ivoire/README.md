@@ -1,23 +1,27 @@
 # langchain-ivoire
 
-> **Status: preview (`0.1.0a3`, alpha).** Access to the hosted API is by request (translation is the
+> **Status: preview (`0.1.0a4`, alpha).** Access to the hosted API is by request (translation is the
 > public service; speech recognition, the voice and embeddings are by approval). Interfaces may change
 > before 0.1.0.
 
 LangChain and LangGraph components for **Ivorian languages**. **Baoulé** (ISO 639-3 `bci`) works now.
 Agni (`any`), Dioula (`dyu`) and Bété (`bev`, `btg`) are planned.
 
-- `IvoireTranscriber` turns speech into Baoulé text and gives a confidence score.
-- `IvoireTranslator` translates Baoulé to and from French, and to and from English through French. It has an `everyday`, `tale` or `formal` style.
-- `IvoireSpeaker` turns Baoulé text into speech (WAV).
-- `with_language(llm, lang="bci")` lets **any chat model** take Baoulé in and give Baoulé back.
-- `create_voice_agent(llm, lang="bci")` is a prebuilt LangGraph voice agent. It runs listen → phrasebook snap → translate → LLM → translate back → speak.
-- `IvoireAudioLoader` turns audio files into `Document`s that hold the transcripts.
-- `IvoireLanguageMiddleware` makes any `create_agent` agent talk in Baoulé (the agent and its tools work in French).
-- `IvoireTranslateTool`, `IvoireTranscribeTool` and `IvoireSpeakTool` are tools for agents. The transcribe tool takes base64, an audio content block or a public http(s) URL (never a local file path), or the latest voice message in the agent's state. The speak tool returns its audio as a standard audio content block artifact.
-- `langchain_ivoire.audio` converts between bytes and LangChain audio content blocks (`to_audio_block`, `from_audio_block`).
+**[English](#quick-start)** · **[Français](#en-français)**
 
-All components are LangChain `Runnable`s, so they compose with `|` and work with `.batch()`, `.with_retry()`, tracing and LangGraph nodes.
+| you want | use |
+|---|---|
+| an agent that is spoken to, and answers, in Baoulé | `create_ivoire_agent(model, tools)` or `IvoireLanguageMiddleware` |
+| any chat model in Baoulé, streamed sentence by sentence | `with_language(llm)` |
+| tools an agent can call (translate, transcribe, speak, phrasebook) | `IvoireToolkit(...).get_tools()` |
+| speech in, speech out | `create_voice_agent(llm)`, `IvoireTranscriber`, `IvoireSpeaker` |
+| to ask a French knowledge base in Baoulé | `IvoireTranslatingRetriever` |
+| plain translation, one text or thousands | `IvoireTranslator` (`.invoke`, `.batch`) |
+| search embeddings | `IvoireEmbeddings` |
+| audio files as documents | `IvoireAudioLoader` |
+| fewer requests, offline tests | `CachedBackend`, `backend="fake"` |
+
+Every component is a LangChain `Runnable`, has sync and async forms, and works in LangGraph nodes.
 
 ## Install
 
@@ -26,7 +30,7 @@ pip install langchain-ivoire            # API client (light: langchain-core, lan
 pip install "langchain-ivoire[mcp]"     # + the ivoire-mcp server
 ```
 
-While only the preview is on PyPI, pip installs it without `--pre`; pin it with `pip install "langchain-ivoire==0.1.0a3"`.
+While only the preview is on PyPI, pip installs it without `--pre`; pin it with `pip install "langchain-ivoire==0.1.0a4"`.
 
 ## Request an API key
 
@@ -46,19 +50,42 @@ The hosted API at `https://api.abyshire.ci` needs an API key issued by Abyshire.
 
 ## Quick start
 
-All examples use the remote backend by default. It reads `IVOIRE_API_KEY` (see [Request an API key](#request-an-api-key)) (and optionally `IVOIRE_BASE_URL`) from the environment. To try everything offline, pass `backend="fake"`.
-
-### Transcribe
-
-```python
-from langchain_ivoire import IvoireTranscriber
-
-asr = IvoireTranscriber(lang="bci")
-t = asr.invoke("come_and_eat.wav")  # bytes, a path, or {"audio": ...}
-print(t.text, t.confidence, t.low_confidence)  # e.g. 'bla di like' 0.962 False
+```bash
+export IVOIRE_API_KEY=...     # from Abyshire; optional: IVOIRE_BASE_URL
 ```
 
-### Translate
+```python
+from langchain_ivoire import IvoireTranslator
+
+to_bci = IvoireTranslator(source="fra", target="bci")
+to_bci.invoke("Venez manger.").text  # 'Bla di like.'
+```
+
+No key yet? The same code runs offline with `backend="fake"` (fixed answers, no network):
+
+```python
+IvoireTranslator(source="fra", target="bci", backend="fake").invoke("Venez manger.")
+```
+
+If the key is missing, the first call says so before anything is sent
+(`IvoireAuthenticationError: ... set IVOIRE_API_KEY ...`).
+
+A Baoulé-speaking agent in one call:
+
+```python
+from langchain_ivoire import create_ivoire_agent
+
+agent = create_ivoire_agent("provider:model", tools=[get_weather])  # any init_chat_model id
+out = agent.invoke({"messages": [{"role": "user", "content": "N tɛ, an ti sɛn?"}]})
+out["messages"][-1].content  # the reply in Baoulé
+out["messages"][-1].additional_kwargs["ivoire"]["fra"]  # the French behind it
+```
+
+## Recipes
+
+Each recipe is complete; all of them accept `backend="fake"` to run offline.
+
+### 1. Translate
 
 ```python
 from langchain_ivoire import IvoireTranslator
@@ -71,16 +98,57 @@ r = to_en.invoke("Bla di like.")
 r.text, r.via  # 'Come and eat.', (('fra', 'Venez manger.'), ('eng', 'Come and eat.'))
 ```
 
-### Speak
+`style` is `everyday`, `tale` or `formal`. Each `Translation` keeps the server's `request_id`,
+`model` and `usage` in `.metadata`.
+
+**Many texts.** `.batch()` sends one request per 32 texts instead of one per text, and keeps the
+order:
 
 ```python
-from langchain_ivoire import IvoireSpeaker, IvoireTranslator
+rows = to_bci.batch(["Bonjour.", "Merci.", "Venez manger."])  # 1 request
+[r.text for r in rows]
+```
+
+**The fast translator.** `model="mini"` uses `abyshire/translate-baoule-mini`: lower latency,
+Baoulé ↔ French only (for English the default translator is used automatically). A good fit for
+voice turns:
+
+```python
+fast = IvoireTranslator(source="fra", target="bci", model="mini")
+```
+
+### 2. Transcribe and speak
+
+```python
+from langchain_ivoire import IvoireSpeaker, IvoireTranscriber, IvoireTranslator
+
+asr = IvoireTranscriber(lang="bci")
+t = asr.invoke("come_and_eat.wav")  # bytes, a path, {"audio": ...} or an audio content block
+print(t.text, t.confidence, t.low_confidence)  # e.g. 'bla di like' 0.962 False
 
 say_in_baoule = IvoireTranslator(lang="bci", source="fra", target="bci") | IvoireSpeaker(lang="bci")
 say_in_baoule.invoke("Venez manger.").save("venez_manger.wav")
 ```
 
-### `IvoireLanguageMiddleware`: a Baoulé agent with `create_agent`
+Voices: `IvoireSpeaker(voice="kouassi")` (default) or `voice="konan"`. Formats:
+`IvoireSpeaker(response_format="mp3")` (also `"opus"`, `"flac"`; WAV by default).
+
+**Stream the audio** so playback starts before the clip is finished. Chunks are 16-bit mono PCM:
+
+```python
+speaker = IvoireSpeaker(lang="bci")
+for chunk in speaker.stream_speech("Bla di like."):  # async: astream_speech
+    player.write(chunk.audio)  # chunk.sample_rate == 24000
+
+from langchain_ivoire.audio import chunks_to_speech
+
+chunks_to_speech(speaker.stream_speech("Bla di like.")).save("clip.wav")
+```
+
+### 3. An agent that talks in Baoulé
+
+`create_ivoire_agent` (see [Quick start](#quick-start)) is the short form of adding the middleware
+yourself:
 
 ```python
 from langchain.agents import create_agent
@@ -102,11 +170,36 @@ out["messages"][-1].additional_kwargs["ivoire"]["fra"]  # what the model said in
 - `after_agent` translates the final answer back to Baoulé and keeps the French in `additional_kwargs["ivoire"]`.
 - Sync and async (`invoke`/`ainvoke`) both work. Put the middleware first in `middleware=[...]`.
 
-Any chat model works: use the `provider:model` id of the model you already use (see `init_chat_model` in the LangChain docs), or pass a chat model instance.
+Any chat model works: use the `provider:model` id of the model you already use (see `init_chat_model` in the LangChain docs), or pass a chat model instance. `create_ivoire_agent` passes `checkpointer=`, `system_prompt=` and the other `create_agent` options through.
 
 Streaming tokens from the model node are French; the Baoulé reply appears when the agent finishes. See `examples/middleware_agent.py` (runs offline).
 
-### `with_language`: any chat model, in Baoulé
+### 4. Give an agent the Baoulé tools
+
+When the agent itself should decide when to translate, listen or speak:
+
+```python
+from langchain.agents import create_agent
+from langchain_ivoire import IvoireToolkit
+
+toolkit = IvoireToolkit(lang="bci", phrasebook="phrasebook.json")
+agent = create_agent("provider:model", tools=toolkit.get_tools())
+```
+
+| tool | does |
+|---|---|
+| `ivoire_translate` | text between `bci`, `fra` and `eng`, with an optional `style` |
+| `ivoire_phrasebook` | looks up phrases a person has checked, by sound or by meaning (when `phrasebook=` is given) |
+| `ivoire_transcribe` | Baoulé speech → text, from base64, an audio content block, a public http(s) URL (never a local file path), or the latest voice message in the agent's state |
+| `ivoire_speak` | Baoulé text → speech; the audio is a standard audio content block artifact |
+| `ivoire_languages` | what the service supports (with `include_languages=True`) |
+
+All tools share one backend. With the toolkit, a failed call (a rate limit, an unsupported
+language) comes back to the model as a short tool message instead of stopping the run; pass
+`handle_errors=False` to raise instead. `IvoireToolkit(include_speech=False)` keeps the text tools
+only, and `get_tools(lang, backend)` remains as the short form. See `examples/toolkit_agent.py`.
+
+### 5. Any chat model, in Baoulé, streamed
 
 ```python
 from langchain.chat_models import init_chat_model
@@ -117,11 +210,34 @@ chat = with_language(model, lang="bci")
 reply = chat.invoke("N tɛ, an ti sɛn?")  # "Hello, how are you?"
 reply.content  # Baoulé reply
 reply.response_metadata["ivoire"]  # {'input_fra': ..., 'output_fra': ..., 'timings_ms': {...}}
+
+for chunk in chat.stream("N tɛ, an ti sɛn?"):  # one translated sentence per chunk
+    print(chunk.content, end="", flush=True)
 ```
 
 The wrapper is itself a `BaseChatModel`, so it works as a drop-in replacement. It accepts message lists, keeps earlier turns (it reuses their French from the metadata), and supports `bind_tools` (passed through to the inner model). It adds a short French system hint that asks the model to reply in short, simple French, because short sentences translate much better. Change the hint with `system_hint="..."` or turn it off with `system_hint=False`.
 
-### Voice agent (LangGraph)
+`stream()` and `astream()` translate each sentence as soon as the model has finished it, so the
+first Baoulé words arrive while the model is still writing. Pipe the chunks into
+`IvoireSpeaker.stream_speech` for a spoken reply with a short wait (`examples/streaming_voice.py`).
+
+### 6. Ask a French knowledge base in Baoulé
+
+```python
+from langchain_ivoire import IvoireTranslatingRetriever
+
+retriever = IvoireTranslatingRetriever(retriever=french_store.as_retriever())
+docs = retriever.invoke("Bla di like.")
+docs[0].metadata["ivoire"]["query"]  # the French the index was searched with
+```
+
+The question is translated to French, your existing retriever searches as usual, and
+`translate_documents=True` also translates the passages back (the original stays in
+`metadata["ivoire"]["original"]`). It needs the translation service only, so it works with any
+index and any embedding model. For Baoulé text indexed directly, use `IvoireEmbeddings` (by
+approval; `examples/baoule_embeddings_rag.py`). See `examples/translating_retriever.py`.
+
+### 7. Voice agent (LangGraph)
 
 ```python
 from langgraph.checkpoint.memory import InMemorySaver
@@ -150,7 +266,158 @@ The graph does the following:
 
 The phrase snap compares sound-alike skeletons. For example, it maps a learner's "bla de le kɛ" to the entry "Bla di like." ("Come and eat.").
 
-### MCP server (any MCP client)
+### 8. Fewer requests: caching, quota, usage
+
+```python
+from langchain_ivoire import CachedBackend, IvoireTranslator, RemoteBackend
+
+api = RemoteBackend()
+backend = CachedBackend(api, ttl=3600)  # greetings and fixed prompts are sent once
+to_bci = IvoireTranslator(source="fra", target="bci", backend=backend)
+to_bci.invoke("Bonjour.")
+to_bci.invoke("Bonjour.")  # served from memory
+backend.stats  # {'hits': 1, 'misses': 1, 'entries': 1}
+
+api.rate_limit  # RateLimit(limit=60, remaining=58), from the last answer
+api.usage  # {'requests': 1, 'characters': 8, 'segments': 1}
+```
+
+Pass the same backend object to every component (`backend=backend`) so they share the cache and
+the connection pool. `CachedBackend(..., cache_speech=True)` also keeps synthesised clips. A
+`IvoireRateLimitError` carries `.retry_after`, `.limit` and `.remaining`.
+
+### 9. Tests without the network
+
+```python
+from langchain_ivoire import FakeBackend, IvoireEmbeddings, IvoireTranslator
+
+fake = FakeBackend(translations={("fra", "bci", "Venez manger."): "Bla di like."})
+assert (
+    IvoireTranslator(source="fra", target="bci", backend=fake).invoke("Venez manger.").text
+    == "Bla di like."
+)
+fake.calls  # what was asked, in order
+IvoireEmbeddings(backend=fake)  # deterministic vectors: vector stores work offline
+```
+
+### 10. Audio files as documents
+
+```python
+from langchain_ivoire import IvoireAudioLoader
+
+docs = IvoireAudioLoader("recordings/", lang="bci").load()
+docs[0].metadata  # {'source': ..., 'duration': ..., 'confidence': ..., 'lang': 'bci', ...}
+```
+
+## En français
+
+Composants LangChain et LangGraph pour les **langues ivoiriennes**. Le **baoulé** (`bci`) est
+disponible ; l'agni, le dioula et le bété sont prévus. La clé d'API se demande à
+**api@abyshire.co.uk** ; sans clé, `backend="fake"` fait tout tourner hors ligne.
+
+### Démarrage rapide
+
+```bash
+pip install langchain-ivoire
+export IVOIRE_API_KEY=...
+```
+
+```python
+from langchain_ivoire import IvoireTranslator
+
+vers_baoule = IvoireTranslator(source="fra", target="bci")
+vers_baoule.invoke("Venez manger.").text  # 'Bla di like.'
+```
+
+Un agent qui comprend et répond en baoulé, en un appel :
+
+```python
+from langchain_ivoire import create_ivoire_agent
+
+agent = create_ivoire_agent("provider:model", tools=[get_weather])
+out = agent.invoke({"messages": [{"role": "user", "content": "N tɛ, an ti sɛn?"}]})
+out["messages"][-1].content  # la réponse en baoulé
+out["messages"][-1].additional_kwargs["ivoire"]["fra"]  # le français d'origine
+```
+
+L'agent et ses outils travaillent en français ; la traduction se fait à l'entrée et à la sortie.
+
+### Recettes
+
+**Traduire beaucoup de textes** : une requête pour 32 textes, l'ordre est conservé.
+
+```python
+vers_baoule.batch(["Bonjour.", "Merci.", "Venez manger."])
+```
+
+**Le traducteur rapide** (baoulé ↔ français, latence plus faible, adapté à la voix) :
+
+```python
+rapide = IvoireTranslator(source="fra", target="bci", model="mini")
+```
+
+**Écouter et parler** : `voice="kouassi"` (par défaut) ou `"konan"` ; `response_format="mp3"` si
+besoin.
+
+```python
+from langchain_ivoire import IvoireSpeaker, IvoireTranscriber
+
+texte = IvoireTranscriber(lang="bci").invoke("question.wav").text
+IvoireSpeaker(lang="bci").invoke("Bla di like.").save("reponse.wav")
+
+for morceau in IvoireSpeaker(lang="bci").stream_speech("Bla di like."):
+    lecteur.write(morceau.audio)  # PCM 16 bits mono, morceau.sample_rate
+```
+
+**Donner les outils baoulé à un agent** (traduire, chercher une phrase vérifiée, transcrire,
+parler). En cas d'échec, l'agent reçoit un court message au lieu d'une exception.
+
+```python
+from langchain.agents import create_agent
+from langchain_ivoire import IvoireToolkit
+
+outils = IvoireToolkit(lang="bci", phrasebook="phrasebook.json").get_tools()
+agent = create_agent("provider:model", tools=outils)
+```
+
+**N'importe quel modèle de chat, en baoulé, phrase par phrase** :
+
+```python
+from langchain_ivoire import with_language
+
+chat = with_language(modele, lang="bci")
+for morceau in chat.stream("N tɛ, an ti sɛn?"):
+    print(morceau.content, end="", flush=True)
+```
+
+**Interroger une base documentaire en français avec une question en baoulé** :
+
+```python
+from langchain_ivoire import IvoireTranslatingRetriever
+
+recherche = IvoireTranslatingRetriever(retriever=base_francaise.as_retriever())
+documents = recherche.invoke("Bla di like.")
+```
+
+**Moins de requêtes** : un cache en mémoire, le quota et la consommation.
+
+```python
+from langchain_ivoire import CachedBackend, RemoteBackend
+
+api = RemoteBackend()
+backend = CachedBackend(api, ttl=3600)
+IvoireTranslator(source="fra", target="bci", backend=backend).invoke("Bonjour.")
+api.rate_limit, api.usage
+```
+
+**Agent vocal** : `create_voice_agent(llm, lang="bci", phrasebook="phrasebook.json")` enchaîne
+écoute, phrases vérifiées, traduction, modèle, traduction retour et voix (voir la
+[recette 7](#7-voice-agent-langgraph)).
+
+La traduction automatique d'une langue peu dotée fait des erreurs. Ne l'utilisez pas sans
+interprète là où une erreur peut nuire (médical, juridique, sécurité).
+
+## MCP server (any MCP client)
 
 ```bash
 pip install "langchain-ivoire[mcp]"
@@ -187,14 +454,6 @@ Configuration comes from `IVOIRE_API_KEY` and `IVOIRE_BASE_URL`. Most MCP client
 
 The transcribe tool refuses loopback and private-network URLs unless you start the server with `--allow-private-urls`.
 
-### Audio documents
-
-```python
-from langchain_ivoire import IvoireAudioLoader
-
-docs = IvoireAudioLoader("recordings/", lang="bci").load()
-docs[0].metadata  # {'source': ..., 'duration': ..., 'confidence': ..., 'lang': 'bci', ...}
-```
 
 ## Backends
 
@@ -230,6 +489,17 @@ Errors are typed. The server sends RFC 9457 `application/problem+json`; every er
 429, 502, 503 and 504 answers and connection failures are retried with exponential backoff; `Retry-After` (seconds or a date) is honoured. Every POST carries an `Idempotency-Key` that stays the same across the retries of one call.
 
 A server without `/v1/translate` (older versions) only offers English → French/Baoulé (through `/speak_bci`); other directions then raise `IvoireUnsupportedError`.
+
+The client in short:
+
+- **Missing key.** With the hosted API and no key, a call raises `IvoireAuthenticationError` (code `missing_api_key`) before any request is sent, and says how to get a key. Self-hosted URLs and HTTP clients you pass yourself are not checked.
+- **Timeouts.** `RemoteBackend(timeout=60)` takes seconds or an `httpx.Timeout` (for example `httpx.Timeout(60, connect=5)`); `max_retries`, `backoff_factor` and `max_backoff` tune the retries.
+- **Quota and usage.** `backend.rate_limit` holds the quota of the last answer (`limit`, `remaining`), `backend.usage` adds up requests, characters, segments and audio seconds, and `backend.reset_usage()` starts again.
+- **One request per clip.** Speech comes back in the answer itself (no second download); `RemoteBackend(inline_audio=False)` restores the two-step form. `RemoteBackend(transcribe_translations=False)` skips the French and English the server adds to each transcript, when you only need the Baoulé.
+- **Streaming.** `synthesize_stream()` / `asynthesize_stream()` yield 24 kHz PCM as it is produced; a failure before the first audio is retried, a failure after it is raised.
+- **Logs.** `logging.getLogger("langchain_ivoire")` at `DEBUG` shows one line per request (method, path, status, duration, request id). Keys, texts and audio are never logged.
+- **Your own HTTP client.** `RemoteBackend(client=httpx.Client(...), async_client=httpx.AsyncClient(...))` for proxies, custom TLS or tests.
+
 
 ## Hosted API and OpenRouter
 
@@ -327,10 +597,10 @@ intervals and method: [`docs/benchmarks.md`](https://github.com/AbyshireAI/langc
 
 | model | test set | result | latency p50 / p90 |
 |---|---|---|---|
-| `abyshire/translate-baoule` | held-out everyday sentences, n = 716 | chrF++ **36.5** bci → fra, **37.1** fra → bci | 237 / 442 ms |
-| | held-out sentences from Baoulé tales, n = 218 | chrF++ 16.1 bci → fra, 19.4 fra → bci | 373 / 608 ms |
-| `abyshire/listen-baoule` | **phone recordings of speakers not seen before** | **WER 19.3 %**, CER 8.3 % | 578 / 998 ms |
-| | read speech, held-out sentences | WER 16.4 %, CER 7.7 % | 645 / 825 ms |
+| `abyshire/translate-baoule` | Set A (general domain), n = 716 | chrF++ **36.5** bci → fra, **37.1** fra → bci | 237 / 442 ms |
+| | Set B (longer sentences), n = 218 | chrF++ 16.1 bci → fra, 19.4 fra → bci | 373 / 608 ms |
+| `abyshire/listen-baoule` | **Set A (held-out speakers)** | **WER 19.3 %**, CER 8.3 % | 578 / 998 ms |
+| | Set B (held-out sentences) | WER 16.4 %, CER 7.7 % | 645 / 825 ms |
 
 There is no standard public test set for Baoulé yet; the sets are small, so read the confidence
 intervals. The voice and the embeddings have not been benchmarked through the API yet. The voice
@@ -362,6 +632,7 @@ cause harm (medical, legal, safety) without a human interpreter.
 ```bash
 uv venv && uv pip install -e . pytest pytest-asyncio pytest-socket langchain-tests ruff mypy
 pytest tests/unit_tests --disable-socket --allow-unix-socket
-pytest tests/integration_tests -m integration          # needs a running server (IVOIRE_TEST_BASE_URL)
-ruff check . && ruff format --check . && mypy langchain_ivoire
+pytest tests/integration_tests -m integration          # needs a running server (IVOIRE_TEST_BASE_URL;
+                                                       # IVOIRE_TEST_API_KEY for the hosted API)
+ruff check . && ruff format --check . && mypy langchain_ivoire tests
 ```

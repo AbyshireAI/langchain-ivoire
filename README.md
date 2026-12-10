@@ -3,7 +3,7 @@
 **Make any LangChain agent speak Baoulé — by voice.**
 
 > [!NOTE]
-> **Status: preview (`0.1.0a3`, alpha).** The hosted API is by request (translation is the public
+> **Status: preview (`0.1.0a4`, alpha).** The hosted API is by request (translation is the public
 > service; speech recognition, the voice and embeddings are by approval). Interfaces may change
 > before 0.1.0.
 
@@ -226,10 +226,10 @@ intervals and method: [`docs/benchmarks.md`](docs/benchmarks.md)):
 
 | model | test set | result | latency p50 / p90 |
 |---|---|---|---|
-| `abyshire/translate-baoule` | held-out everyday sentences, n = 716 | chrF++ **36.5** bci → fra, **37.1** fra → bci | 237 / 442 ms |
-| | held-out sentences from Baoulé tales, n = 218 | chrF++ 16.1 bci → fra, 19.4 fra → bci | 373 / 608 ms |
-| `abyshire/listen-baoule` | **phone recordings of speakers not seen before** | **WER 19.3 %**, CER 8.3 % | 578 / 998 ms |
-| | read speech, held-out sentences | WER 16.4 %, CER 7.7 % | 645 / 825 ms |
+| `abyshire/translate-baoule` | Set A (general domain), n = 716 | chrF++ **36.5** bci → fra, **37.1** fra → bci | 237 / 442 ms |
+| | Set B (longer sentences), n = 218 | chrF++ 16.1 bci → fra, 19.4 fra → bci | 373 / 608 ms |
+| `abyshire/listen-baoule` | **Set A (held-out speakers)** | **WER 19.3 %**, CER 8.3 % | 578 / 998 ms |
+| | Set B (held-out sentences) | WER 16.4 %, CER 7.7 % | 645 / 825 ms |
 
 There is no standard public test set for Baoulé yet; the sets are small, so read the confidence
 intervals. The voice and the embeddings have not been benchmarked through the API yet.
@@ -303,6 +303,8 @@ from langchain_ivoire import IvoireEmbeddings, IvoireSpeaker, OpenRouterBackend
 
 api = OpenRouterBackend(base_url="https://api.abyshire.ci")  # key from IVOIRE_API_KEY
 IvoireSpeaker(backend=api).invoke("Bla di like.")
+# voices: "kouassi" (default), "konan"
+IvoireSpeaker(backend=api, voice="konan").invoke("Bla di like.")
 emb = IvoireEmbeddings()  # the Abyshire API by default, IVOIRE_API_KEY
 ```
 
@@ -313,6 +315,10 @@ was granted (`OpenRouterBackend(listen_model=..., speak_model=..., embed_model=.
 - `OPENROUTER_API_KEY` is only ever sent to OpenRouter. With any other `base_url` the key comes from
   `api_key=` or `IVOIRE_API_KEY`. Keys never appear in logs, reprs or error messages.
 - Model ids can be changed: `OpenRouterBackend(translate_model=..., voice=..., ...)`.
+- Voices: Kouassi (`"kouassi"`, the default voice) and Konan (`"konan"`, a deeper voice). Choose
+  one per speaker or tool with `IvoireSpeaker(voice="konan")` or `IvoireSpeakTool(voice="konan")`;
+  without it the default voice (Kouassi) is used, as before. `"akissi"` is a deprecated alias of
+  Kouassi; the older ids `"female"` and `"male"` still work. An unknown voice is rejected by the API (HTTP 400).
 - The default `remote` backend's `base_url` can point at any Abyshire API URL you were given; it uses
   the native endpoints (`/v1/translate`, ...) rather than the OpenAI-compatible ones.
 

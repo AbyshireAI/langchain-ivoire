@@ -311,8 +311,10 @@ def test_embedding_count_mismatch() -> None:
         be.embed(["a"])
 
 
-def test_other_backends_do_not_embed(fake: object) -> None:
-    emb = IvoireEmbeddings(backend=fake)  # type: ignore[arg-type]
+def test_backends_without_embeddings_do_not_embed() -> None:
+    from langchain_ivoire import IvoireBackend
+
+    emb = IvoireEmbeddings(backend=IvoireBackend())
     with pytest.raises(IvoireUnsupportedError):
         emb.embed_query("a")
 

@@ -18,7 +18,9 @@ class AsyncOnly(IvoireBackend):
     async def atranscribe(self, audio: bytes, *, lang: str) -> Transcription:
         return Transcription(text=f"{len(audio)} bytes", lang=lang)
 
-    async def asynthesize(self, text: str, *, lang: str) -> Speech:
+    async def asynthesize(  # type: ignore[override]
+        self, text: str, *, lang: str
+    ) -> Speech:
         return Speech(audio=silent_wav(0.1), text=text, lang=lang)
 
     async def atranslate_hop(

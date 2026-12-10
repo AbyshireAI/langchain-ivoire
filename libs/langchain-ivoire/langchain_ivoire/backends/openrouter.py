@@ -42,7 +42,7 @@ logged, printed or included in exceptions.
 from __future__ import annotations
 
 import os
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Iterator, Sequence
 from typing import Any, NoReturn
 from urllib.parse import urlsplit
 
@@ -56,7 +56,7 @@ from langchain_ivoire.exceptions import (
     IvoireServerError,
     IvoireUnsupportedError,
 )
-from langchain_ivoire.types import Speech, Transcription, Translation
+from langchain_ivoire.types import Speech, SpeechChunk, Transcription, Translation
 
 __all__ = [
     "EMBED_MODEL",
@@ -127,7 +127,9 @@ class OpenRouterBackend(RemoteBackend):
             as ``listen_model``.
         embed_model: model id for search embeddings (``abyshire/embed-baoule``). Approval only,
             as ``listen_model``.
-        voice: the ``voice`` sent with speech requests.
+        voice: the ``voice`` sent with speech requests when the speaker names none
+            (``"default"`` = the default voice, Kouassi; ``"female"`` for Kouassi or ``"male"`` for
+            Konan).
         app_url: optional ``HTTP-Referer`` header (OpenRouter uses it to attribute your app).
         app_title: optional ``X-Title`` header (the same, by name).
         **kwargs: the remaining :class:`RemoteBackend` options (``timeout``, ``max_retries``,
@@ -235,9 +237,16 @@ class OpenRouterBackend(RemoteBackend):
         self._legacy("audio_url downloads")
 
     # ---- translation: POST /chat/completions -------------------------------------------------
-    def _chat_payload(self, text: str, source: str, target: str, style: str) -> dict[str, Any]:
+    def _chat_model(self, model: str | None, source: str, target: str) -> str:
+        """The model id for one call (``"mini"`` = the fast translator, not used for English)."""
+        chosen = self._model_for(model, source, target) if model is not None else None
+        return chosen or self.translate_model or TRANSLATE_MODEL
+
+    def _chat_payload(
+        self, text: str, source: str, target: str, style: str, model: str | None = None
+    ) -> dict[str, Any]:
         return {
-            "model": self.translate_model,
+            "model": self._chat_model(model, source, target),
             "messages": [
                 {"role": "system", "content": translation_instruction(source, target, style)},
                 {"role": "user", "content": text},
@@ -296,7 +305,13 @@ class OpenRouterBackend(RemoteBackend):
         )
 
     def translate(
-        self, texts: Sequence[str], *, source: str, target: str, style: str = "everyday"
+        self,
+        texts: Sequence[str],
+        *,
+        source: str,
+        target: str,
+        style: str = "everyday",
+        model: str | None = None,
     ) -> list[Translation]:
         """One chat completion per text (long texts are split at sentence ends, then joined)."""
         texts = list(texts)
@@ -310,9 +325,10 @@ class OpenRouterBackend(RemoteBackend):
                 r = self._request(
                     "POST",
                     self._v1("/chat/completions"),
-                    json=self._chat_payload(piece, source, target, style),
+                    json=self._chat_payload(piece, source, target, style, model),
                 )
                 out, d = self._chat_text(r)
+                self._count(d.get("usage"))
                 outs.append(out)
                 ds.append(d)
                 rid = _request_id(r) or d.get("id")
@@ -324,7 +340,13 @@ class OpenRouterBackend(RemoteBackend):
         return res
 
     async def atranslate(
-        self, texts: Sequence[str], *, source: str, target: str, style: str = "everyday"
+        self,
+        texts: Sequence[str],
+        *,
+        source: str,
+        target: str,
+        style: str = "everyday",
+        model: str | None = None,
     ) -> list[Translation]:
         texts = list(texts)
         self._check_translate(source, target, style)
@@ -337,9 +359,10 @@ class OpenRouterBackend(RemoteBackend):
                 r = await self._arequest(
                     "POST",
                     self._v1("/chat/completions"),
-                    json=self._chat_payload(piece, source, target, style),
+                    json=self._chat_payload(piece, source, target, style, model),
                 )
                 out, d = self._chat_text(r)
+                self._count(d.get("usage"))
                 outs.append(out)
                 ds.append(d)
                 rid = _request_id(r) or d.get("id")
@@ -360,6 +383,7 @@ class OpenRouterBackend(RemoteBackend):
 
     def _to_transcription(self, resp: httpx.Response, audio: bytes, lang: str) -> Transcription:
         d = resp.json()
+        self._count(d.get("usage"))
         text = str(d.get("text") or "").strip()
         info = wav_info(audio)
         dur = d.get("duration")
@@ -397,13 +421,21 @@ class OpenRouterBackend(RemoteBackend):
         return self._to_transcription(r, audio, lang)
 
     # ---- text -> speech: POST /audio/speech --------------------------------------------------
-    def _speech_payload(self, text: str) -> dict[str, Any]:
+    def _speech_payload(
+        self, text: str, voice: str | None = None, response_format: str = "wav"
+    ) -> dict[str, Any]:
         return {
             "model": self.speak_model,
             "input": text,
-            "voice": self.voice,
-            "response_format": "wav",
+            "voice": voice if voice is not None else self.voice,
+            "response_format": response_format,
         }
+
+    def _speech_body(self, text: str, voice: str | None, fmt: str) -> dict[str, Any]:
+        return self._speech_payload(text, voice, fmt)
+
+    def _audio_headers(self, idempotency_key: str | None) -> dict[str, str]:
+        return self._headers(idempotency_key)
 
     def _to_speech(self, resp: httpx.Response, text: str, lang: str) -> Speech:
         ctype = resp.headers.get("content-type", "").split(";")[0].strip().lower()
@@ -429,17 +461,54 @@ class OpenRouterBackend(RemoteBackend):
             metadata=meta,
         )
 
-    def synthesize(self, text: str, *, lang: str) -> Speech:
+    def synthesize(
+        self,
+        text: str,
+        *,
+        lang: str,
+        voice: str | None = None,
+        response_format: str | None = None,
+    ) -> Speech:
         self._check_lang(lang)
         self._check_access("speak_model")
-        r = self._request("POST", self._v1("/audio/speech"), json=self._speech_payload(text))
+        fmt = self._speech_format(response_format)
+        r = self._request(
+            "POST", self._v1("/audio/speech"), json=self._speech_payload(text, voice, fmt)
+        )
         return self._to_speech(r, text, lang)
 
-    async def asynthesize(self, text: str, *, lang: str) -> Speech:
+    async def asynthesize(
+        self,
+        text: str,
+        *,
+        lang: str,
+        voice: str | None = None,
+        response_format: str | None = None,
+    ) -> Speech:
         self._check_lang(lang)
         self._check_access("speak_model")
-        r = await self._arequest("POST", self._v1("/audio/speech"), json=self._speech_payload(text))
+        fmt = self._speech_format(response_format)
+        r = await self._arequest(
+            "POST", self._v1("/audio/speech"), json=self._speech_payload(text, voice, fmt)
+        )
         return self._to_speech(r, text, lang)
+
+    def synthesize_stream(
+        self, text: str, *, lang: str, voice: str | None = None, chunk_ms: int = 200
+    ) -> Iterator[SpeechChunk]:
+        self._check_lang(lang)
+        self._check_access("speak_model")
+        yield from super().synthesize_stream(text, lang=lang, voice=voice, chunk_ms=chunk_ms)
+
+    async def asynthesize_stream(
+        self, text: str, *, lang: str, voice: str | None = None, chunk_ms: int = 200
+    ) -> AsyncIterator[SpeechChunk]:
+        self._check_lang(lang)
+        self._check_access("speak_model")
+        async for chunk in super().asynthesize_stream(
+            text, lang=lang, voice=voice, chunk_ms=chunk_ms
+        ):
+            yield chunk
 
     # ---- text -> vectors: POST /embeddings ---------------------------------------------------
     def _embed_batches(self, texts: Sequence[str], kind: str) -> list[dict[str, Any]]:
@@ -457,9 +526,10 @@ class OpenRouterBackend(RemoteBackend):
             for i in range(0, len(texts), EMBED_BATCH)
         ]
 
-    @staticmethod
-    def _vectors(resp: httpx.Response, n: int) -> list[list[float]]:
-        rows = resp.json().get("data") or []
+    def _vectors(self, resp: httpx.Response, n: int) -> list[list[float]]:
+        body = resp.json()
+        self._count(body.get("usage"))
+        rows = body.get("data") or []
         try:
             ordered = sorted(rows, key=lambda r: int(r.get("index", 0)))
             vecs = [[float(x) for x in r["embedding"]] for r in ordered]
